@@ -97,6 +97,7 @@ namespace BdmIde
         private ushort _base;
         private readonly List<int> _breakLines = new List<int>();
         private int _hlLine = -1;
+        private Color _hlTint = Skin.LineHl;
 
         // 控件
         private RichTextBox _edit;
@@ -106,15 +107,20 @@ namespace BdmIde
         private ToolStripComboBox _cbPort;
         private ToolStripComboBox _cbBaud;
         private ToolStripTextBox _tbBase;
-        private ToolStripButton _btnConnect, _btnBuild, _btnLoad, _btnStep, _btnRun;
+        private ToolStripButton _btnConnect, _btnBuild, _btnLoad, _btnReset, _btnStep, _btnRun;
         private TabControl _tabs;
         private DataGridView _grid;
         private Label _lblFlags;
         private ComboBox _cbReg;
         private TextBox _tbRegVal;
         private TextBox _tbMemAddr, _tbMemLen, _tbMem;
+        private CheckBox _cbAscii;
+        private System.Collections.Generic.List<KeyValuePair<ushort, byte[]>> _lastDump;
         private TextBox _tbLog;
         private ListBox _lstBreak;
+        private DataGridView _gridVars;
+        private Label _lblVarInfo;
+        private List<AsmSymbol> _syms;              // 最近一次编译解析出的变量表
         private StatusStrip _status;
         private ToolStripStatusLabel _lblState, _lblInfo;
         private SplitContainer _split;
@@ -125,7 +131,7 @@ namespace BdmIde
             _cfg = AppSettings.Load();
             _base = (ushort)_cfg.LoadBase;
 
-            Text = "BL2000 8088 IDE 调试工作台  v1.2   (NASM + 串口 + BDM 单步/断点)";
+            Text = "BL2000 8088 IDE 调试工作台  v1.4   (NASM + 串口 + BDM 单步/断点)";
             Font = new Font("Microsoft YaHei UI", 9F);
             Size = new Size(1200, 780);
             MinimumSize = new Size(940, 620);
@@ -136,7 +142,7 @@ namespace BdmIde
             LoadCfgToUi();
 
             Log("BL2000 8088 IDE 已启动。");
-            Log("流程: 打开 .asm → 编译(F7) → 连接串口 → 下载(F8) → 单步(F10) / 运行(F5)。");
+            Log("流程: 打开 .asm → 编译(F7) → 连接串口 → 下载(F8) → 单步(F10) / 运行(F5) / 复位(F4)。");
             Log("提示: 未接板子时可在端口里选「(演示模式)」走一遍界面流程。");
 
             if (_cfg.LastFile.Length > 0 && File.Exists(_cfg.LastFile)) OpenFile(_cfg.LastFile);
@@ -226,8 +232,10 @@ namespace BdmIde
             build.DropDownItems.Add(Item("每行数据字节数...", Keys.None, (s, e) => PickLineWidth()));
 
             var dbg = new ToolStripMenuItem("调试(&D)");
+            dbg.DropDownItems.Add(Item("复位到起点    F4", Keys.None, (s, e) => DoReset()));
             dbg.DropDownItems.Add(Item("连接 / 断开", Keys.None, (s, e) => DoConnect()));
             dbg.DropDownItems.Add(Item("读全部寄存器    F2", Keys.None, (s, e) => DoReadRegs()));
+            dbg.DropDownItems.Add(Item("刷新变量值      F6", Keys.None, (s, e) => DoRefreshVars()));
             dbg.DropDownItems.Add(new ToolStripSeparator());
             dbg.DropDownItems.Add(Item("单步 T          F10", Keys.None, (s, e) => DoStep("T")));
             dbg.DropDownItems.Add(Item("越过 CALL/INT P", Keys.None, (s, e) => DoStep("P")));
@@ -298,6 +306,11 @@ namespace BdmIde
             t.Items.Add(_btnLoad);
 
             t.Items.Add(new ToolStripSeparator());
+
+            _btnReset = new ToolStripButton("复位 F4")
+            { ToolTipText = "CS:IP 及全部寄存器恢复上电缺省, 程序回到起点(不重新下载)" };
+            _btnReset.Click += (s, e) => DoReset();
+            t.Items.Add(_btnReset);
 
             _btnStep = new ToolStripButton("单步 F10") { ToolTipText = "发 T 命令, 执行一条指令" };
             _btnStep.Click += (s, e) => DoStep("T");
@@ -376,6 +389,49 @@ namespace BdmIde
             tabReg.Controls.Add(_grid);
             tabReg.Controls.Add(regBottom);
 
+            // --- 变量 (源码里的 db/dw/dd/times/resb 定义) ---
+            var tabVar = new TabPage("变量");
+            var varTop = new Panel { Dock = DockStyle.Top, Height = 36, Padding = new Padding(6, 4, 6, 0) };
+            var vflow = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
+            var btnVarRead = new Button { Text = "刷新值 F6", Width = 92, Height = 25, Margin = new Padding(0, 3, 0, 0) };
+            btnVarRead.Click += (s, e) => DoRefreshVars();
+            vflow.Controls.Add(btnVarRead);
+            _lblVarInfo = new Label
+            {
+                Text = "先编译(F7)才会列出变量",
+                AutoSize = true,
+                Margin = new Padding(10, 8, 0, 0),
+                ForeColor = Skin.TextDim
+            };
+            vflow.Controls.Add(_lblVarInfo);
+            varTop.Controls.Add(vflow);
+
+            _gridVars = new DataGridView
+            {
+                Dock = DockStyle.Fill,
+                AllowUserToAddRows = false,
+                AllowUserToDeleteRows = false,
+                AllowUserToResizeRows = false,
+                RowHeadersVisible = false,
+                ReadOnly = true,
+                SelectionMode = DataGridViewSelectionMode.FullRowSelect,
+                MultiSelect = false,
+                BackgroundColor = Color.White,
+                BorderStyle = BorderStyle.None,
+                Font = new Font("Consolas", 10.5F),
+                AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
+                EnableHeadersVisualStyles = false
+            };
+            _gridVars.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "变量", FillWeight = 100 });
+            _gridVars.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "地址", FillWeight = 54 });
+            _gridVars.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "字节", FillWeight = 40 });
+            _gridVars.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "定义", FillWeight = 55 });
+            _gridVars.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "当前值", FillWeight = 170 });
+            _gridVars.CellDoubleClick += (s, e) => GotoVar(e.RowIndex);
+
+            tabVar.Controls.Add(_gridVars);
+            tabVar.Controls.Add(varTop);
+
             // --- 内存 ---
             var tabMem = new TabPage("内存");
             var memTop = new Panel { Dock = DockStyle.Top, Height = 34, Padding = new Padding(6, 4, 6, 0) };
@@ -389,6 +445,15 @@ namespace BdmIde
             var btnMem = new Button { Text = "读取 D", Width = 76, Height = 24, Margin = new Padding(8, 3, 0, 0) };
             btnMem.Click += (s, e) => DoReadMem();
             flow.Controls.Add(btnMem);
+            _cbAscii = new CheckBox
+            {
+                Text = "ASCII",
+                AutoSize = true,
+                Margin = new Padding(10, 6, 0, 0),
+                Checked = false
+            };
+            _cbAscii.CheckedChanged += (s, e) => RepaintDump();
+            flow.Controls.Add(_cbAscii);
             memTop.Controls.Add(flow);
 
             _tbMem = new TextBox
@@ -446,6 +511,7 @@ namespace BdmIde
             tabLog.Controls.Add(logBottom);
 
             _tabs.TabPages.Add(tabReg);
+            _tabs.TabPages.Add(tabVar);
             _tabs.TabPages.Add(tabMem);
             _tabs.TabPages.Add(tabBrk);
             _tabs.TabPages.Add(tabLog);
@@ -568,12 +634,17 @@ namespace BdmIde
             _grid.AlternatingRowsDefaultCellStyle.SelectionForeColor = Color.White;
             _grid.RowHeadersDefaultCellStyle.BackColor = Skin.BluePale;
 
+            // ---- 变量表: 与寄存器表同一套皮肤 ----
+            StyleGrid(_gridVars);
+
             _lblFlags.ForeColor = Skin.Navy;
             _lblFlags.Font = new Font("Consolas", 10F, FontStyle.Bold);
 
             // ---- 内存窗 / 日志窗 / 断点列表 ----
             _tbMem.BackColor = Skin.Code;
             _tbMem.ForeColor = Skin.Text;
+            _tbMem.WordWrap = false;                      // 只横向滚动, 绝不折行, 一行就是 16 字节
+            _tbMem.Font = new Font("Consolas", 9.75F);    // 73 字符/行放得下, 不会被控件宽度挤断
             _tbLog.BackColor = Skin.Terminal;             // 日志做成深蓝终端
             _tbLog.ForeColor = Skin.TerminalTx;
             _lstBreak.BackColor = Skin.Code;
@@ -583,6 +654,31 @@ namespace BdmIde
             Skin.Paint(this);
             _lblFlags.ForeColor = Skin.Navy;              // Paint 会覆盖 Label, 这里再钉一次
             _gutter.BackColor = Skin.BluePale;
+        }
+
+        /// <summary>给 DataGridView 套上蓝色表头 / 白底隔行色</summary>
+        private static void StyleGrid(DataGridView g)
+        {
+            if (g == null) return;
+            g.BackgroundColor = Skin.BluePale;
+            g.GridColor = Skin.BlueEdge;
+            g.EnableHeadersVisualStyles = false;
+            g.ColumnHeadersDefaultCellStyle.BackColor = Skin.Navy;
+            g.ColumnHeadersDefaultCellStyle.ForeColor = Skin.TextOnDark;
+            g.ColumnHeadersDefaultCellStyle.SelectionBackColor = Skin.Navy;
+            g.ColumnHeadersDefaultCellStyle.SelectionForeColor = Skin.TextOnDark;
+            g.ColumnHeadersDefaultCellStyle.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold);
+            g.ColumnHeadersDefaultCellStyle.Padding = new Padding(4, 2, 0, 2);
+            g.ColumnHeadersHeight = 26;
+            g.DefaultCellStyle.BackColor = Skin.Code;
+            g.DefaultCellStyle.ForeColor = Skin.Text;
+            g.DefaultCellStyle.SelectionBackColor = Skin.Blue;
+            g.DefaultCellStyle.SelectionForeColor = Color.White;
+            g.AlternatingRowsDefaultCellStyle.BackColor = Skin.BluePale;
+            g.AlternatingRowsDefaultCellStyle.ForeColor = Skin.Text;
+            g.AlternatingRowsDefaultCellStyle.SelectionBackColor = Skin.Blue;
+            g.AlternatingRowsDefaultCellStyle.SelectionForeColor = Color.White;
+            g.RowHeadersDefaultCellStyle.BackColor = Skin.BluePale;
         }
 
         /// <summary>下拉菜单里的每一项用深蓝字 (它们坐在浅底上), 分隔线跟着调</summary>
@@ -633,6 +729,7 @@ namespace BdmIde
             {
                 _base = (ushort)AppSettings.ParseHex(_tbBase.Text.Trim(), _base);
                 _tbBase.Text = _base.ToString("X4");
+                RefreshVarGrid();
             };
         }
 
@@ -656,8 +753,11 @@ namespace BdmIde
             if (!ConfirmDiscard()) return;
             _edit.Clear();
             _path = ""; _dirty = false; _build = null;
+            _syms = null;
             _enc = Encoding.GetEncoding(936);
             _breakLines.Clear(); RefreshBreakList();
+            _gutter.SetPc(-1);
+            RefreshVarGrid();
             HighlightLine(-1);
             UpdateTitle();
         }
@@ -686,10 +786,13 @@ namespace BdmIde
                 _dirty = false;
                 _cfg.LastFile = path;
                 _build = null;
+                _syms = null;
                 HighlightLine(-1);
                 UpdateTitle();
                 Log("已打开 " + path);
                 _gutter.SetBreaks(_breakLines);
+                _gutter.SetPc(-1);
+                RefreshVarGrid();
             }
             catch (Exception ex)
             {
@@ -763,7 +866,7 @@ namespace BdmIde
         private void UpdateTitle()
         {
             string name = _path.Length > 0 ? Path.GetFileName(_path) : "(未命名)";
-            Text = string.Format("BL2000 8088 IDE 调试工作台  v1.2  -  {0}{1}",
+            Text = string.Format("BL2000 8088 IDE 调试工作台  v1.4  -  {0}{1}",
                 name, _dirty ? " *" : "");
         }
 
@@ -789,6 +892,7 @@ namespace BdmIde
             if (v < 0 || v > 0xFFFF) { MessageBox.Show("地址必须是 0000-FFFF。"); return; }
             _base = (ushort)v;
             _tbBase.Text = _base.ToString("X4");
+            RefreshVarGrid();
         }
 
         private void PickLineWidth()
@@ -837,6 +941,10 @@ namespace BdmIde
                     r.Binary.Length, _base, _base + r.Binary.Length - 1, r.Map.Count, r.ElapsedMs));
                 _lblInfo.Text = string.Format("编译成功: {0} 字节", r.Binary.Length);
                 RefreshBreakList();
+
+                // 从源码 + lst 地址表解析数据变量(名字 / 地址 / 字节数)
+                _syms = AsmSymbols.Parse(src, r.Map, DetectEncoding(src));
+                RefreshVarGrid();
             }, ex =>
             {
                 Log("[编译异常] " + ex.Message);
@@ -975,8 +1083,199 @@ namespace BdmIde
         //====================================================================
         // 调试动作
         //====================================================================
-        private void DoReadRegs()
+        //---------------------------------------------------------------
+        // 变量观测: 名字 / 地址 / 字节数 / 当前值
+        //---------------------------------------------------------------
+        private void RefreshVarGrid()
         {
+            if (_gridVars == null) return;
+            _gridVars.Rows.Clear();
+            if (_syms == null || _syms.Count == 0)
+            {
+                _lblVarInfo.Text = (_build != null && _build.Ok)
+                    ? "没找到数据变量(只认 名字: db/dw/dd/times/resb 这类定义)"
+                    : "先编译(F7)才会列出变量";
+                return;
+            }
+            foreach (AsmSymbol s in _syms)
+            {
+                _gridVars.Rows.Add(s.Name,
+                    s.Addr(_base).ToString("X4"),
+                    s.Size.ToString(CultureInfo.InvariantCulture),
+                    s.Decl,
+                    "----");
+            }
+            _lblVarInfo.Text = string.Format("{0} 个变量, 地址 = 装载基址 {1:X4} + lst 偏移, 双击行跳到源码",
+                _syms.Count, _base);
+        }
+
+        private void GotoVar(int row)
+        {
+            if (row < 0 || _syms == null || row >= _syms.Count) return;
+            AsmSymbol s = _syms[row];
+            _tbMemAddr.Text = s.Addr(_base).ToString("X4");
+            _tbMemLen.Text = s.Size.ToString(CultureInfo.InvariantCulture);
+            HighlightLine(s.SrcLine);
+            GotoLine(s.SrcLine, true);
+            _edit.Focus();
+        }
+
+        private void DoRefreshVars()
+        {
+            if (_build == null || !_build.Ok)
+            {
+                MessageBox.Show("请先编译一次(F7)。", "变量", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (_syms == null || _syms.Count == 0)
+            {
+                MessageBox.Show("源码里没有找到数据变量。\r\n只认这种形式: 名字: db/dw/dd/times N db/resb N ...",
+                    "变量", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (!EnsureMonitor()) return;
+
+            int lo = 0x10000, hi = 0;
+            foreach (AsmSymbol s in _syms)
+            {
+                int a = s.Addr(_base);
+                if (a < lo) lo = a;
+                if (a + s.Size > hi) hi = a + s.Size;
+            }
+            if (hi <= lo) return;
+
+            int len = hi - lo;
+            if (len > 0x800)
+            {
+                Log(string.Format("[变量] 变量区跨度 {0} 字节, 只读前 800h 字节", len));
+                len = 0x800;
+            }
+            int start = lo;
+            RunIo<byte[]>("读变量",
+                () => ReadRange(start, len),
+                buf => FillVarValues(buf, start),
+                ex => Log("[读变量失败] " + ex.Message));
+        }
+
+        /// <summary>用 D 命令分段把 [addr, addr+len) 读回来</summary>
+        private byte[] ReadRange(int addr, int len)
+        {
+            var buf = new byte[len];
+            int got = 0;
+            while (got < len)
+            {
+                int chunk = Math.Min(0x100, len - got);
+                string cmd = string.Format("D {0:X4} {1:X4}", (addr + got) & 0xFFFF, chunk);
+                string reply = _mon.Execute(cmd, 15000);
+                var items = MonitorText.ParseDump(reply);
+                if (items.Count == 0)
+                    throw new System.IO.IOException("板子没回内存数据: " + cmd + "\r\n" + reply);
+
+                bool any = false;
+                foreach (var kv in items)
+                {
+                    for (int i = 0; i < kv.Value.Length; i++)
+                    {
+                        int off = ((kv.Key + i) & 0xFFFF) - addr;
+                        if (off >= 0 && off < len)
+                        {
+                            buf[off] = kv.Value[i];
+                            any = true;
+                        }
+                    }
+                }
+                if (!any) throw new System.IO.IOException("D 应答地址对不上: " + cmd);
+                got += chunk;
+            }
+            return buf;
+        }
+
+        private void FillVarValues(byte[] buf, int start)
+        {
+            if (_syms == null) return;
+            for (int i = 0; i < _syms.Count && i < _gridVars.Rows.Count; i++)
+            {
+                AsmSymbol s = _syms[i];
+                int off = s.Addr(_base) - start;
+                if (off < 0 || off >= buf.Length)
+                {
+                    _gridVars.Rows[i].Cells[4].Value = "(越界)";
+                    continue;
+                }
+                int n = Math.Min(s.Size, buf.Length - off);
+                var part = new byte[n];
+                Array.Copy(buf, off, part, 0, n);
+                _gridVars.Rows[i].Cells[4].Value = FmtBytes(part, s.Size > n);
+            }
+            _lblInfo.Text = string.Format("变量值已刷新 ({0} 个)", _syms.Count);
+            Log("[变量] 已刷新 " + _syms.Count + " 个变量");
+        }
+
+        private static string FmtBytes(byte[] b, bool truncated)
+        {
+            const int MAX = 8;
+            int n = Math.Min(b.Length, MAX);
+            var sb = new StringBuilder();
+            for (int i = 0; i < n; i++)
+            {
+                if (i > 0) sb.Append(' ');
+                sb.Append(b[i].ToString("X2"));
+            }
+            if (truncated || b.Length > MAX) sb.Append(" ...");
+            return sb.ToString();
+        }
+
+        //---------------------------------------------------------------
+        // 复位: 把现场恢复成上电缺省, 程序回到起点
+        //---------------------------------------------------------------
+        private void DoReset()
+        {
+            if (!EnsureMonitor()) return;
+
+            ushort ip = _base;
+            RunIo<string>("复位", () => ResetToStart(ip), reply =>
+            {
+                ApplyRegisters(reply, StopKind.None);
+                string where = "";
+                if (_build != null && _build.Ok)
+                {
+                    int ln = _build.Map.LineOfOffset(0);
+                    if (ln > 0) where = string.Format(", 源码第 {0} 行", ln);
+                }
+                Log(string.Format("[复位] CS:IP=0000:{0:X4}{1}, 通用寄存器/段寄存器清零, SP=7FFE, FLAGS=0202", ip, where));
+                _lblInfo.Text = string.Format("已复位: 程序回到起点 {0:X4}{1}", ip, where);
+            }, ex =>
+            {
+                Log("[复位失败] " + ex.Message);
+                MessageBox.Show(ex.Message, "复位", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            });
+        }
+
+        /// <summary>在后台线程跑: 逐条 R 把 14 个寄存器写回缺省, 最后再 R 一次读回全部现场</summary>
+        private string ResetToStart(ushort ip)
+        {
+            var seq = new List<string>();
+            foreach (string r in new string[] { "AX", "BX", "CX", "DX", "SI", "DI", "BP", "DS", "ES", "SS" })
+                seq.Add("R " + r + " 0000");
+            seq.Add("R CS 0000");
+            seq.Add("R SP 7FFE");
+            seq.Add("R FL 0202");                       // 固件里标志字叫 FL (两字母查表)
+            seq.Add("R IP " + ip.ToString("X4"));       // IP 放最后, 避免中途被别的命令影响
+
+            var sb = new StringBuilder();
+            foreach (string cmd in seq)
+            {
+                string rp = _mon.Execute(cmd, 8000);
+                string err = MonitorText.DetectError(rp);
+                if (err != null) throw new System.IO.IOException("复位失败: " + cmd + " → " + err);
+                sb.Append(MonitorText.StripEcho(rp, cmd).Trim()).Append("  ");
+            }
+
+            string all = _mon.Execute("R", 10000);      // 读回完整现场给界面用
+            return all;
+        }
+
+        private void DoReadRegs()        {
             if (!EnsureMonitor()) return;
             RunIo<string>("读寄存器", () => _mon.Execute("R", 10000), reply =>
             {
@@ -1065,9 +1364,20 @@ namespace BdmIde
             {
                 string body = MonitorText.StripEcho(reply, cmd);
                 body = body.Replace(MonitorText.Prompt, "").TrimEnd();
+                // 统一按每行 16 字节重排, 避免板子原始行被文本框折成两半看不清
+                var dump = MonitorText.ParseDump(reply);
+                _lastDump = dump;
+                if (dump.Count > 0) body = MonitorText.FormatHexDump(dump, 16, _cbAscii.Checked).TrimEnd();
                 _tbMem.Text = body;
-                Log(cmd + " → " + body.Split('\n').Length + " 行");
+                Log(cmd + " → " + dump.Count + " 段 / " + body.Split('\n').Length + " 行 (16 字节/行)");
             }, ex => Log("[读内存失败] " + ex.Message));
+        }
+
+        /// <summary>改了 ASCII 勾选就按最近一次的数据重排, 不用再读一遍板子</summary>
+        private void RepaintDump()
+        {
+            if (_lastDump == null || _lastDump.Count == 0) return;
+            _tbMem.Text = MonitorText.FormatHexDump(_lastDump, 16, _cbAscii.Checked).TrimEnd();
         }
 
         private void ApplyRegisters(string reply, StopKind stop)
@@ -1089,7 +1399,8 @@ namespace BdmIde
                 int off = (ip - _base) & 0xFFFF;
                 if (off >= 0 && off < 0x10000) line = _build.Map.LineOfOffset(off);
             }
-            HighlightLine(line);
+            HighlightLine(line, Skin.PcRow);      // 停留行淡黄, 与行号栏黄箭头呼应
+            _gutter.SetPc(line);          // 行号栏黄色箭头跟着 IP 走
 
             string where = line > 0 ? string.Format("行 {0}", line) : "（不在源码范围）";
             if (stop != StopKind.None)
@@ -1160,6 +1471,8 @@ namespace BdmIde
             else if (e.KeyCode == Keys.F7) { DoBuild(); e.Handled = true; }
             else if (e.KeyCode == Keys.F8) { DoDownload(); e.Handled = true; }
             else if (e.KeyCode == Keys.F2) { DoReadRegs(); e.Handled = true; }
+            else if (e.KeyCode == Keys.F6) { DoRefreshVars(); e.Handled = true; }
+            else if (e.KeyCode == Keys.F4) { DoReset(); e.Handled = true; }
         }
 
         private void GotoLine(int line, bool scroll)
@@ -1174,13 +1487,20 @@ namespace BdmIde
 
         private void HighlightLine(int line)
         {
-            if (line == _hlLine) return;
+            HighlightLine(line, Skin.LineHl);
+        }
+
+        /// <summary>把某一行涂成底色; 程序停留行传 Skin.PcRow(淡黄), 其他用淡蓝</summary>
+        private void HighlightLine(int line, Color tint)
+        {
+            if (line == _hlLine && tint == _hlTint) return;
             int s0 = _edit.SelectionStart, l0 = _edit.SelectionLength;
             if (_hlLine > 0) SetLineBack(_hlLine, Color.Empty);
             _hlLine = line;
+            _hlTint = tint;
             if (line > 0)
             {
-                SetLineBack(line, Skin.LineHl);
+                SetLineBack(line, tint);
                 _edit.Select(Math.Max(0, _edit.GetFirstCharIndexFromLine(line - 1)), 0);
                 _edit.ScrollToCaret();
             }
@@ -1249,6 +1569,7 @@ namespace BdmIde
             _btnConnect.Enabled = on;
             _btnBuild.Enabled = on;
             _btnLoad.Enabled = on;
+            _btnReset.Enabled = on;
             _btnStep.Enabled = on;
             _btnRun.Enabled = on;
             _cbPort.Enabled = on;

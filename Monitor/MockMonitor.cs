@@ -99,6 +99,7 @@ namespace BdmIde
             string[] p = rest.Split(new[] { ' ', ',' }, StringSplitOptions.RemoveEmptyEntries);
             string name = p[0].ToUpperInvariant();
             if (name.Length == 1) name = name + (p.Length > 1 ? p[1].ToUpperInvariant() : "");
+            if (name == "FL") name = "FLAGS";        // 固件里标志字用两字母 FL, 演示模式跟着认
             if (!_reg.ContainsKey(name)) { sb.Append("\r\n参数错误(地址须在 0000-FFFF 线性范围内)\r\n"); return; }
 
             ushort val;

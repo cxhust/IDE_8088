@@ -12,15 +12,15 @@ start:
         mov  cx, 5               ; 循环 5 次
         xor  ax, ax              ; 累加器清零
         mov dx,0
-        mov al,0fh
+        ;mov al,0fh
         out dx,al
 loop1:
-        add  al, [si]            ; 注意: DS 必须为 0000h (BDM 缺省现场已如此)
+        add  ax, [si]            ; 注意: DS 必须为 0000h (BDM 缺省现场已如此)
         inc  si
         loop loop1
-        mov  [sum], al           ; 存结果
+        mov  [sum], ax           ; 存结果
 here:
         jmp  here                ; 停机等待观察, 用 NMI 键或断点退出
 
 data:   db   11h, 22h, 33h, 44h, 55h
-sum:    db   0
+sum:    dw   0

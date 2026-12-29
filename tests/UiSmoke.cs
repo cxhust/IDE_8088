@@ -76,8 +76,11 @@ namespace BdmIde
             Check("编辑器控件存在", edit != null, "");
             Check("寄存器表 13 行", grid != null && grid.Rows.Count == 13,
                   grid == null ? "null" : grid.Rows.Count.ToString());
-            Check("页签数 = 4", tabs != null && tabs.TabPages.Count == 4,
+            Check("页签数 = 5", tabs != null && tabs.TabPages.Count == 5,
                   tabs == null ? "null" : tabs.TabPages.Count.ToString());
+            Check("页签里有变量页",
+                  tabs != null && tabs.TabPages[1].Text == "变量",
+                  tabs == null ? "null" : tabs.TabPages[1].Text);
             Check("日志控件存在", log != null, "");
 
             // ---- 蓝色主题是否真的生效 ----
@@ -143,6 +146,24 @@ namespace BdmIde
             Check("生成 .bin 非空", binLen > 0, binLen.ToString());
             Check("lst 映射到源行", mapCount >= 10, mapCount.ToString());
 
+            // ---- 变量表: 编译后应列出 sum5.asm 里的 data / sum ----
+            var gridVars = Field(f, "_gridVars") as DataGridView;
+            Check("变量表列数 = 5", gridVars != null && gridVars.Columns.Count == 5,
+                  gridVars == null ? "null" : gridVars.Columns.Count.ToString());
+            Check("变量表列出 2 个变量", gridVars != null && gridVars.Rows.Count == 2,
+                  gridVars == null ? "null" : gridVars.Rows.Count.ToString());
+            if (gridVars != null && gridVars.Rows.Count >= 2)
+            {
+                Check("第一行是 data", (gridVars.Rows[0].Cells[0].Value as string) == "data",
+                      gridVars.Rows[0].Cells[0].Value as string);
+                Check("data 地址 2019", (gridVars.Rows[0].Cells[1].Value as string) == "2019",
+                      gridVars.Rows[0].Cells[1].Value as string);
+                Check("data 占 5 字节", (gridVars.Rows[0].Cells[2].Value as string) == "5",
+                      gridVars.Rows[0].Cells[2].Value as string);
+                Check("sum 地址 201E", (gridVars.Rows[1].Cells[1].Value as string) == "201E",
+                      gridVars.Rows[1].Cells[1].Value as string);
+            }
+
             if (!okBuild || binLen == 0)
             {
                 Console.WriteLine("  SKIP  编译未通过, 跳过下载/单步 (避免弹窗阻塞)");
@@ -170,6 +191,20 @@ namespace BdmIde
             Check("寄存器已填满(SP=7FFE)",
                   (grid.Rows[4].Cells[1].Value as string) == "7FFE", grid.Rows[4].Cells[1].Value as string);
 
+            // ---- 复位: 回到起点, 行号栏出现黄色箭头 ----
+            Call(f, "DoReset");
+            WaitIdle(f, 30000);
+            string ipReset = grid.Rows[12].Cells[1].Value as string;
+            Check("复位后 IP=2000", ipReset == "2000", ipReset);
+            Check("复位后 AX=0000", (grid.Rows[0].Cells[1].Value as string) == "0000",
+                  grid.Rows[0].Cells[1].Value as string);
+            var pcProp = gutter.GetType().GetProperty("PcLine", Priv);
+            object pcVal = pcProp == null ? null : pcProp.GetValue(gutter, null);
+            Check("黄色箭头指向起点(第 11 行)", pcVal is int && (int)pcVal == 11,
+                  pcVal == null ? "null" : pcVal.ToString());
+            Check("状态栏提示已复位", lblInfo != null && lblInfo.Text.IndexOf("已复位", StringComparison.Ordinal) >= 0,
+                  lblInfo == null ? "null" : lblInfo.Text);
+
             // ---- 读内存 ----
             Call(f, "DoReadMem");
             WaitIdle(f, 20000);
@@ -183,6 +218,17 @@ namespace BdmIde
             var lst = Field(f, "_lstBreak") as ListBox;
             Check("断点被记录", lst != null && lst.Items.Count == 1,
                   lst == null ? "null" : lst.Items.Count.ToString());
+
+            // ---- 刷新变量值(演示模式: 内存里是刚下载的 sum5 数据) ----
+            Call(f, "DoRefreshVars");
+            WaitIdle(f, 20000);
+            if (gridVars != null && gridVars.Rows.Count >= 2)
+            {
+                string v0 = gridVars.Rows[0].Cells[4].Value as string;
+                string v1 = gridVars.Rows[1].Cells[4].Value as string;
+                Check("data 值为 11 22 33 44 55", v0 == "11 22 33 44 55", v0);
+                Check("sum 值为全 0(初值 0, 随 db/dw 宽度)", v1 == "00" || v1 == "00 00", v1);
+            }
 
             f.GetType().GetField("_dirty", Priv).SetValue(f, false);   // 别让 Close 弹保存询问
             f.Close();

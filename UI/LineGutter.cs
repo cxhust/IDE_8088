@@ -5,11 +5,12 @@ using System.Windows.Forms;
 
 namespace BdmIde
 {
-    /// <summary>编辑器左侧的行号栏: 行号 + 断点红点, 点击行号切换断点</summary>
+    /// <summary>编辑器左侧的行号栏: 行号 + 断点红点 + 程序停留处的黄色箭头, 点击行号切换断点</summary>
     internal sealed class LineGutter : Control
     {
         private RichTextBox _rt;
         private readonly List<int> _breaks = new List<int>();
+        private int _pc = -1;                       // 程序停留(当前 IP)所在行, 1 起, -1 不画
 
         public event Action<int> BreakToggle;
 
@@ -17,7 +18,7 @@ namespace BdmIde
         {
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer
                      | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
-            Width = 52;
+            Width = 54;
             BackColor = Skin.BluePale;
             Font = new Font("Consolas", 9.75F);
         }
@@ -39,6 +40,16 @@ namespace BdmIde
             Invalidate();
         }
 
+        /// <summary>设置程序停留行(黄色箭头所指), 传 -1 清除</summary>
+        public void SetPc(int line)
+        {
+            if (line == _pc) return;
+            _pc = line;
+            Invalidate();
+        }
+
+        public int PcLine { get { return _pc; } }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             using (var bg = new SolidBrush(BackColor)) e.Graphics.FillRectangle(bg, ClientRectangle);
@@ -58,21 +69,43 @@ namespace BdmIde
                 if (p.Y > ClientSize.Height) break;
 
                 int no = i + 1;
+                bool isPc = (no == _pc);
 
-                // 光标所在行: 浅蓝底条, 与编辑区当前行高亮对齐
-                if (i == caretLine)
+                // 停留行: 淡黄底条 (盖住光标行的浅蓝, 让"跑到哪了"一眼看见)
+                if (isPc)
+                {
+                    using (var hl = new SolidBrush(Skin.PcRow))
+                        e.Graphics.FillRectangle(hl, 0, p.Y, Width - 1, Font.Height + 2);
+                }
+                else if (i == caretLine)
                 {
                     using (var hl = new SolidBrush(Skin.BlueLight))
                         e.Graphics.FillRectangle(hl, 0, p.Y, Width - 1, Font.Height + 2);
                 }
 
+                // 黄色三角箭头 ▶ 指向当前指令
+                if (isPc)
+                {
+                    var tri = new Point[]
+                    {
+                        new Point(3, p.Y + 3),
+                        new Point(3, p.Y + Font.Height - 1),
+                        new Point(12, p.Y + (Font.Height + 2) / 2 - 1)
+                    };
+                    using (var br = new SolidBrush(Skin.PcArrow)) e.Graphics.FillPolygon(br, tri);
+                    using (var pe = new Pen(Color.FromArgb(190, 120, 0)))
+                        e.Graphics.DrawPolygon(pe, tri);
+                }
+
                 if (_breaks.Contains(no))
                 {
                     using (var br = new SolidBrush(Skin.BreakDot))
-                        e.Graphics.FillEllipse(br, 4, p.Y + 4, 8, 8);
+                        e.Graphics.FillEllipse(br, 15, p.Y + 4, 8, 8);
                 }
+
                 TextRenderer.DrawText(e.Graphics, no.ToString(), Font,
-                    new Rectangle(16, p.Y, Width - 20, 18), Skin.TextDim,
+                    new Rectangle(24, p.Y, Width - 28, 18),
+                    isPc ? Color.FromArgb(150, 96, 0) : Skin.TextDim,
                     TextFormatFlags.Right | TextFormatFlags.NoPadding);
             }
         }

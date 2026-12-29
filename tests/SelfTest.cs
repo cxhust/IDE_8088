@@ -64,6 +64,20 @@ namespace BdmIde
             Check("首行 2000 且 16 字节", dump.Count > 0 && dump[0].Key == 0x2000 && dump[0].Value.Length == 16, "");
             Check("次行首字节 11", dump.Count > 1 && dump[1].Value[0] == 0x11, "");
 
+            Console.WriteLine("[3b] 内存排版(每行 16 字节)");
+            var half = MonitorText.ParseDump(
+                "2000: 01 02 03 04 05 06 07 08\r\n" +
+                "2008: 09 0A 0B 0C 0D 0E 0F 10\r\n");
+            string fmt = MonitorText.FormatHexDump(half, 16);
+            string[] fl = fmt.Replace("\r\n", "\n").TrimEnd('\n').Split('\n');
+            Check("板子按 8 字节回也排成一行 16 字节", fl.Length == 1, fl.Length.ToString());
+            Check("行首是 2000:", fl.Length > 0 && fl[0].StartsWith("2000: ", StringComparison.Ordinal),
+                  fl.Length > 0 ? fl[0] : "");
+            Check("一行 54 字符(窄面板也放得下)", fl.Length > 0 && fl[0].Length == 54,
+                  fl.Length > 0 ? fl[0].Length.ToString() : "");
+            Check("默认不带 ASCII 列", fl.Length > 0 && fl[0].IndexOf('|') < 0, "");
+            Check("勾上 ASCII 才出现竖线", MonitorText.FormatHexDump(half, 16, true).IndexOf('|') >= 0, "");
+
             Console.WriteLine("[4] 装载结果 / 错误");
             Check("地址范围",
                 MonitorText.ParseLoadedRange("装载完成, 地址范围 0000-0002\r\n") == "0000-0002", "");
@@ -118,6 +132,86 @@ namespace BdmIde
                       map.LineOfOffset(0x0716).ToString());
             }
             else Check("bdm.lst 存在", false, lst);
+
+            Console.WriteLine("[8] 变量解析(源码 + lst 偏移)");
+            // 8a: 真实样本 samples\sum5.asm, 地址从 lst 查(这里手工给同值)
+            string sum5 = @"samples\sum5.asm";
+            if (File.Exists(sum5))
+            {
+                var map2 = new SourceMap();
+                map2.Add(25, 0x19);
+                map2.Add(26, 0x1E);
+                var v = AsmSymbols.Parse(sum5, map2, new UTF8Encoding(false));
+                Check("sum5 解析出 2 个变量", v.Count == 2, v.Count.ToString());
+                if (v.Count == 2)
+                {
+                    Check("data 在 0019", v[0].Name == "data" && v[0].Offset == 0x19, v[0].Name + "@" + v[0].Offset.ToString("X4"));
+                    Check("data 占 5 字节", v[0].Size == 5, v[0].Size.ToString());
+                    Check("data 来自第 25 行", v[0].SrcLine == 25, v[0].SrcLine.ToString());
+                    Check("sum 在 001E", v[1].Name == "sum" && v[1].Offset == 0x1E,
+                          v[1].Name + "@" + v[1].Offset.ToString("X4"));
+                    Check("sum 是单/双字节标量(跟着 db/dw 走)", v[1].Size == 1 || v[1].Size == 2, v[1].Size.ToString());
+                    Check("装到 2000 后 data 地址 2019", v[0].Addr(0x2000) == 0x2019, v[0].Addr(0x2000).ToString("X4"));
+                }
+            }
+            else Check("samples\\sum5.asm 存在", false, sum5);
+
+            // 8b: 各种伪指令 / times / equ 常量 / resb / 纯标号不算
+            string tmp = Path.Combine(Path.GetTempPath(), "bdm_vars_selftest.asm");
+            string[] src = new string[]
+            {
+                "org 2000h",            // 1
+                "N equ 6",              // 2
+                "",                     // 3
+                "buf: times 4 dw 0",    // 4   -> 8 字节 @0000
+                "txt: db 'ABC', 0",     // 5   -> 4 字节 @0008
+                "tbl: resb 10",         // 6   -> 10 字节 @000C
+                "ary: times N db 0",    // 7   -> 6 字节 @0016
+                "here:",                // 8   纯标号, 不算变量
+                "    mov ax, buf",      // 9
+                "tail dw 1234h",        // 10  无冒号写法 -> 2 字节 @001E
+            };
+            File.WriteAllText(tmp, string.Join("\r\n", src) + "\r\n", new UTF8Encoding(false));
+            var map3 = new SourceMap();
+            map3.Add(4, 0x00);
+            map3.Add(5, 0x08);
+            map3.Add(6, 0x0C);
+            map3.Add(7, 0x16);
+            map3.Add(8, 0x1C);
+            map3.Add(9, 0x1C);
+            map3.Add(10, 0x1E);
+            var v3 = AsmSymbols.Parse(tmp, map3, new UTF8Encoding(false));
+            Check("纯标号不算变量, 得到 5 个", v3.Count == 5, v3.Count.ToString());
+            if (v3.Count == 5)
+            {
+                Check("times 4 dw = 8 字节", v3[0].Size == 8, v3[0].Size.ToString());
+                Check("字符串 'ABC',0 = 4 字节", v3[1].Size == 4, v3[1].Size.ToString());
+                Check("resb 10 = 10 字节", v3[2].Size == 10, v3[2].Size.ToString());
+                Check("times N(equ 6) = 6 字节", v3[3].Size == 6, v3[3].Size.ToString());
+                Check("无冒号写法 tail 也认", v3[4].Name == "tail" && v3[4].Size == 2,
+                      v3[4].Name + "/" + v3[4].Size);
+            }
+            try { File.Delete(tmp); } catch { }
+
+            Console.WriteLine("[9] 复位序列(演示模式)");
+            var mr = new MockMonitor();
+            mr.Open("", 0);
+            mr.Execute("T", 1000);                                   // 先跑一步, IP 离开起点
+            string r1 = mr.Execute("R AX 1234", 1000);
+            Check("R AX 1234 被接受", MonitorText.DetectError(r1) == null, r1.Trim());
+            string rf = mr.Execute("R FL 0202", 1000);
+            Check("R FL 0202 被接受(固件里标志字是两字母 FL)", MonitorText.DetectError(rf) == null, rf.Trim());
+            var rg = new string[] { "AX", "BX", "CX", "DX", "SI", "DI", "BP", "DS", "ES", "SS" };
+            foreach (string rgn in rg) mr.Execute("R " + rgn + " 0000", 1000);
+            mr.Execute("R CS 0000", 1000);
+            mr.Execute("R SP 7FFE", 1000);
+            mr.Execute("R FL 0202", 1000);
+            mr.Execute("R IP 2000", 1000);
+            RegisterSet rsr = MonitorText.ParseRegisters(mr.Execute("R", 1000));
+            Check("复位后 IP=2000", rsr != null && rsr["IP"] == 0x2000, rsr == null ? "null" : rsr["IP"].ToString("X4"));
+            Check("复位后 AX 清零", rsr != null && rsr["AX"] == 0, rsr == null ? "null" : rsr["AX"].ToString("X4"));
+            Check("复位后 SP=7FFE", rsr != null && rsr["SP"] == 0x7FFE, rsr == null ? "null" : rsr["SP"].ToString("X4"));
+            Check("复位后 FLAGS=0202", rsr != null && rsr.FlagWord == 0x0202, rsr == null ? "null" : rsr.FlagWord.ToString("X4"));
 
             Console.WriteLine();
             Console.WriteLine("结果: {0} 通过, {1} 失败", _pass, _fail);

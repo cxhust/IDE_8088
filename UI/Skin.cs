@@ -31,6 +31,8 @@ namespace BdmIde
 
         // ---- 语义色 ----
         public static readonly Color BreakDot   = Color.FromArgb(214, 62, 62);   // 断点红点 (蓝底上仍醒目)
+        public static readonly Color PcArrow    = Color.FromArgb(240, 160, 0);  // 程序停留处黄色箭头
+        public static readonly Color PcRow      = Color.FromArgb(255, 246, 214); // 停留行淡黄底
         public static readonly Color Ok         = Color.FromArgb(96, 175, 255);  // 成功
         public static readonly Color Warn       = Color.FromArgb(255, 199, 87);  // 警告
         public static readonly Color Err        = Color.FromArgb(255, 130, 130); // 错误

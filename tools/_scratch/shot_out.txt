@@ -1,0 +1,3 @@
+mem seeded 32B
+gutter={X=0,Y=0,Width=54,Height=659} | edit={X=54,Y=0,Width=670,Height=659}
+saved ui_reset_done.png 1200x780 45669B

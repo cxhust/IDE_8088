@@ -1,12 +1,17 @@
 ﻿using System;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 
 // offline preview helper: build real window -> demo mode -> PrintWindow -> PNG -> exit
+// args: <out.png> [asm] [tabIndex] [dtb|mem|mem2|var|step|rst] [ascii]
+//   var  : build, seed sum5.bin, refresh variable grid (tab 1)
+//   step : build, seed, single-step once (IP moves, yellow arrow follows)
+//   rst  : build, seed, single-step then reset (arrow back to entry)
 internal static class Shot
 {
     [DllImport("user32.dll")]
@@ -19,13 +24,73 @@ internal static class Shot
 
     private static BindingFlags F = BindingFlags.Instance | BindingFlags.NonPublic;
 
+    private static void WaitIdle(Form f, int maxMs)
+    {
+        int t = 0;
+        while (t < maxMs)
+        {
+            Application.DoEvents();
+            object busy = f.GetType().GetField("_busy", F).GetValue(f);
+            if (!(busy is bool) || !(bool)busy) return;
+            Thread.Sleep(50);
+            t += 50;
+        }
+        Console.WriteLine("warn: busy timeout");
+    }
+
+    private static void Call(Form f, string name, params object[] a)
+    {
+        MethodInfo m = f.GetType().GetMethod(name, F);
+        if (m != null) { m.Invoke(f, a); WaitIdle(f, 40000); }
+    }
+
+    private static void SeedMem(Form f, bool withText)
+    {
+        try
+        {
+            var mon = f.GetType().GetField("_mon", F).GetValue(f);
+            if (mon == null) return;
+            var mem = mon.GetType().GetField("_mem", F).GetValue(mon) as byte[];
+            string bin = Path.Combine(Environment.CurrentDirectory, "samples", "sum5.bin");
+            if (mem == null || !File.Exists(bin)) return;
+            byte[] bb = File.ReadAllBytes(bin);
+            Array.Copy(bb, 0, mem, 0x2000, bb.Length);
+            if (withText)
+            {
+                byte[] st = System.Text.Encoding.ASCII.GetBytes("BL2000 8088 DEBUG MONITOR DEMO");
+                Array.Copy(st, 0, mem, 0x2030, st.Length);
+            }
+            Console.WriteLine("mem seeded " + bb.Length + "B");
+        }
+        catch (Exception ex) { Console.WriteLine("seed: " + ex.Message); }
+        Application.DoEvents();
+    }
+
+    private static void Prepare(Form f)
+    {
+        object cfgObj = f.GetType().GetField("_cfg", F).GetValue(f);
+        string nasm = Path.GetFullPath(Path.Combine(Environment.CurrentDirectory,
+            "..", "BL2000_Debug_Bootloader", "demo", "nasm.exe"));
+        if (File.Exists(nasm) && cfgObj != null)
+            cfgObj.GetType().GetField("NasmPath").SetValue(cfgObj, nasm);
+        f.GetType().GetField("_dirty", F).SetValue(f, false);
+
+        Call(f, "DoBuild");
+        SeedMem(f, false);
+    }
+
     [STAThread]
     private static void Main(string[] args)
     {
         string outPath = args.Length > 0 ? args[0] : "ui_preview.png";
         string asmPath = args.Length > 1 ? args[1] : "";
         int tabIdx = args.Length > 2 ? int.Parse(args[2]) : -1;
-        bool readMem = args.Length > 3 && args[3] == "mem";
+        string mode = args.Length > 3 ? args[3] : "";
+        bool buildDl = mode == "mem2";
+        bool readMem = mode == "mem" || mode == "mem2";
+        bool varMode = mode == "var";
+        bool stepMode = mode == "step";
+        bool rstMode = mode == "rst";
 
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
@@ -38,26 +103,33 @@ internal static class Shot
 
         try
         {
-            if (asmPath.Length > 0)
-            {
-                MethodInfo m = f.GetType().GetMethod("OpenFile", F);
-                if (m != null) m.Invoke(f, new object[] { asmPath });
-                Application.DoEvents();
-            }
+            if (asmPath.Length > 0) Call(f, "OpenFile", asmPath);
+
             var cbp = (ToolStripComboBox)f.GetType().GetField("_cbPort", F).GetValue(f);
             if (cbp != null) cbp.SelectedIndex = 0;
-            MethodInfo dc = f.GetType().GetMethod("DoConnect", F);
-            if (dc != null) dc.Invoke(f, null);
-            Application.DoEvents();
-            MethodInfo dr = f.GetType().GetMethod("DoReadRegs", F);
-            if (dr != null) dr.Invoke(f, null);
-            Application.DoEvents();
+            Call(f, "DoConnect");
+            Call(f, "DoReadRegs");
+
+            if (varMode || stepMode || rstMode)
+            {
+                Prepare(f);
+                if (varMode) Call(f, "DoRefreshVars");
+                if (stepMode || rstMode)
+                {
+                    Call(f, "DoStep", "T");
+                    if (rstMode) Call(f, "DoReset");
+                }
+            }
 
             if (readMem)
             {
-                MethodInfo dm = f.GetType().GetMethod("DoReadMem", F);
-                if (dm != null) dm.Invoke(f, null);
-                Application.DoEvents();
+                if (buildDl) SeedMem(f, true);
+                Call(f, "DoReadMem");
+                if (args.Length > 4 && args[4] == "ascii")
+                {
+                    var cb = f.GetType().GetField("_cbAscii", F).GetValue(f) as CheckBox;
+                    if (cb != null) { cb.Checked = true; Application.DoEvents(); }
+                }
             }
 
             var tabs = (TabControl)f.GetType().GetField("_tabs", F).GetValue(f);
@@ -74,10 +146,10 @@ internal static class Shot
             RECT r;
             GetWindowRect(f.Handle, out r);
             int w = r.R - r.L, h = r.B - r.T;
-            bool dtb = args.Length > 3 && args[3] == "dtb";
+            bool dtb = mode == "dtb";
             var gut = (Control)f.GetType().GetField("_gutter", F).GetValue(f);
             var edt = (Control)f.GetType().GetField("_edit", F).GetValue(f);
-            Console.WriteLine("gutter=" + (gut != null ? gut.Bounds.ToString() : "null") + " vis=" + (gut != null && gut.Visible)
+            Console.WriteLine("gutter=" + (gut != null ? gut.Bounds.ToString() : "null")
                               + " | edit=" + (edt != null ? edt.Bounds.ToString() : "null"));
 
             using (var bmp = new Bitmap(w, h))
@@ -96,7 +168,7 @@ internal static class Shot
                     }
                 }
                 bmp.Save(outPath, ImageFormat.Png);
-                Console.WriteLine("saved " + outPath + " " + w + "x" + h + " " + new System.IO.FileInfo(outPath).Length + "B");
+                Console.WriteLine("saved " + outPath + " " + w + "x" + h + " " + new FileInfo(outPath).Length + "B");
             }
         }
         catch (Exception ex) { Console.WriteLine("shot: " + ex.Message); }

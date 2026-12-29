@@ -74,7 +74,7 @@ namespace BdmIde
                 RegexOptions.Compiled);
 
         private static readonly Regex RxDump =
-            new Regex(@"^([0-9A-Fa-f]{4}):[ \t]+((?:[0-9A-Fa-f]{2}[ \t]+){1,16})",
+            new Regex(@"^([0-9A-Fa-f]{4}):[ \t]+([0-9A-Fa-f]{2}(?:[ \t]+[0-9A-Fa-f]{2}){0,15})",
                 RegexOptions.Compiled | RegexOptions.Multiline);
 
         /// <summary>解析寄存器三行。找不到任何字段返回 null</summary>
@@ -169,6 +169,69 @@ namespace BdmIde
                 list.Add(new KeyValuePair<ushort, byte[]>(addr, bytes));
             }
             return list;
+        }
+
+        /// <summary>每行 perLine 字节的 hexdump, 默认只出十六进制(窄面板放得下)</summary>
+        public static string FormatHexDump(List<KeyValuePair<ushort, byte[]>> dump, int perLine)
+        {
+            return FormatHexDump(dump, perLine, false);
+        }
+
+        /// <summary>把字节按固定宽度重排成 hexdump; withAscii=true 时行尾再加一列可打印字符</summary>
+        public static string FormatHexDump(List<KeyValuePair<ushort, byte[]>> dump, int perLine, bool withAscii)
+        {
+            if (dump == null || dump.Count == 0) return "";
+            if (perLine < 1) perLine = 16;
+
+            // 先把地址连续的若干条合成一整段, 再按 perLine 切行; 板子若按 8 字节一行回也照样排成 16
+            var seg = new List<KeyValuePair<ushort, byte[]>>();
+            int startAddr = 0;
+            var buf = new List<byte>();
+            bool has = false;
+            foreach (var kv in dump)
+            {
+                if (has && kv.Key == (ushort)(startAddr + buf.Count))
+                {
+                    buf.AddRange(kv.Value);
+                }
+                else
+                {
+                    if (has) seg.Add(new KeyValuePair<ushort, byte[]>(buf.Count > 0 ? (ushort)startAddr : kv.Key, buf.ToArray()));
+                    startAddr = kv.Key;
+                    buf = new List<byte>(kv.Value);
+                    has = true;
+                }
+            }
+            if (has) seg.Add(new KeyValuePair<ushort, byte[]>(buf.Count > 0 ? (ushort)startAddr : (ushort)0, buf.ToArray()));
+
+            var sb = new System.Text.StringBuilder();
+            foreach (var kv in seg)
+            {
+                byte[] b = kv.Value;
+                for (int i = 0; i < b.Length; i += perLine)
+                {
+                    int n = Math.Min(perLine, b.Length - i);
+                    sb.AppendFormat("{0:X4}: ", (ushort)(kv.Key + i));
+                    for (int j = 0; j < perLine; j++)
+                    {
+                        if (j < n) sb.AppendFormat("{0:X2} ", b[i + j]);
+                        else sb.Append("   ");
+                    }
+                    if (withAscii)
+                    {
+                        sb.Append('|');
+                        for (int j = 0; j < n; j++)
+                        {
+                            byte c = b[i + j];
+                            sb.Append(c >= 0x20 && c <= 0x7E ? (char)c : '.');
+                        }
+                        for (int j = n; j < perLine; j++) sb.Append(' ');
+                        sb.Append('|');
+                    }
+                    sb.Append("\r\n");
+                }
+            }
+            return sb.ToString();
         }
 
         /// <summary>解析 L 命令的结束提示, 返回 null 表示没找到</summary>
