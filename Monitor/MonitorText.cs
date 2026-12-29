@@ -1,0 +1,214 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Text.RegularExpressions;
+
+namespace BdmIde
+{
+    /// <summary>一次 SHOW_REGS 的解析结果</summary>
+    public sealed class RegisterSet
+    {
+        public static readonly string[] Names =
+        {
+            "AX", "BX", "CX", "DX", "SP", "BP",
+            "SI", "DI", "DS", "ES", "SS", "CS", "IP"
+        };
+
+        private readonly Dictionary<string, ushort> _v = new Dictionary<string, ushort>();
+
+        public string FlagText = "";
+        public int FlagWord = 0;
+
+        public ushort this[string name]
+        {
+            get
+            {
+                ushort r;
+                return _v.TryGetValue(name, out r) ? r : (ushort)0;
+            }
+            set { _v[name] = value; }
+        }
+
+        public bool Has(string name) { return _v.ContainsKey(name); }
+
+        public IEnumerable<KeyValuePair<string, ushort>> Items
+        {
+            get
+            {
+                foreach (string n in Names)
+                    if (_v.ContainsKey(n))
+                        yield return new KeyValuePair<string, ushort>(n, _v[n]);
+            }
+        }
+
+        public override string ToString()
+        {
+            var sb = new System.Text.StringBuilder();
+            foreach (var kv in Items)
+                sb.AppendFormat("{0}={1:X4}  ", kv.Key, kv.Value);
+            sb.Append(FlagText);
+            return sb.ToString();
+        }
+    }
+
+    /// <summary>停机原因</summary>
+    public enum StopKind
+    {
+        None = 0,
+        Step = 1,          // T 单步
+        Break = 2,         // 0CCh 断点
+        Nmi = 3,           // 面板 NMI
+        StepOver = 4       // P 越过 CALL/INT
+    }
+
+    /// <summary>把监控程序的文本应答翻译成结构化数据</summary>
+    public static class MonitorText
+    {
+        public const string Prompt = "BDM>";
+
+        private static readonly Regex RxReg =
+            new Regex(@"\b(AX|BX|CX|DX|SP|BP|SI|DI|DS|ES|SS|CS|IP)=([0-9A-Fa-f]{4})",
+                RegexOptions.Compiled);
+
+        private static readonly Regex RxFlagWord =
+            new Regex(@"\b(NV|OV|UP|DN|DI|EI|PL|NG|NZ|ZR|NA|AF|PO|PE|NC|CY)\b",
+                RegexOptions.Compiled);
+
+        private static readonly Regex RxDump =
+            new Regex(@"^([0-9A-Fa-f]{4}):[ \t]+((?:[0-9A-Fa-f]{2}[ \t]+){1,16})",
+                RegexOptions.Compiled | RegexOptions.Multiline);
+
+        /// <summary>解析寄存器三行。找不到任何字段返回 null</summary>
+        public static RegisterSet ParseRegisters(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return null;
+            var m = RxReg.Matches(text);
+            if (m.Count < 13) return null;
+
+            var rs = new RegisterSet();
+            foreach (Match x in m)
+                rs[x.Groups[1].Value.ToUpperInvariant()] =
+                    Convert.ToUInt16(x.Groups[2].Value, 16);
+
+            // 标志词只从最后一行（含 IP= 的那行）取，避免误抓其它文本
+            string flagLine = "";
+            foreach (string line in text.Replace("\r", "").Split('\n'))
+                if (line.IndexOf("IP=", StringComparison.Ordinal) >= 0)
+                    flagLine = line;
+
+            var fw = RxFlagWord.Matches(flagLine);
+            if (fw.Count >= 8)
+            {
+                var parts = new List<string>();
+                int start = fw.Count - 8;
+                for (int i = start; i < fw.Count; i++) parts.Add(fw[i].Value);
+                rs.FlagText = string.Join(" ", parts.ToArray());
+                rs.FlagWord = FlagToWord(parts);
+            }
+            return rs;
+        }
+
+        private static int FlagToWord(List<string> f)
+        {
+            int w = 0x0002;                       // bit1 保留位, 8086 恒为 1
+            foreach (string s in f)
+            {
+                switch (s)
+                {
+                    case "OV": w |= 0x0800; break;
+                    case "DN": w |= 0x0400; break;
+                    case "EI": w |= 0x0200; break;
+                    case "NG": w |= 0x0080; break;
+                    case "ZR": w |= 0x0040; break;
+                    case "AF": w |= 0x0010; break;
+                    case "PE": w |= 0x0004; break;
+                    case "CY": w |= 0x0001; break;
+                }
+            }
+            return w;
+        }
+
+        /// <summary>解析停机原因</summary>
+        public static StopKind ParseStop(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return StopKind.None;
+            int i = text.IndexOf("** 停机 **", StringComparison.Ordinal);
+            if (i < 0) return StopKind.None;
+            string tail = text.Substring(i);
+            if (tail.IndexOf("越过 CALL", StringComparison.Ordinal) >= 0) return StopKind.StepOver;
+            if (tail.IndexOf("NMI", StringComparison.Ordinal) >= 0) return StopKind.Nmi;
+            if (tail.IndexOf("断点", StringComparison.Ordinal) >= 0) return StopKind.Break;
+            if (tail.IndexOf("单步", StringComparison.Ordinal) >= 0) return StopKind.Step;
+            return StopKind.None;
+        }
+
+        public static string StopText(StopKind k)
+        {
+            switch (k)
+            {
+                case StopKind.Step: return "单步";
+                case StopKind.Break: return "断点";
+                case StopKind.Nmi: return "NMI 按键";
+                case StopKind.StepOver: return "单步(越过 CALL/INT)";
+                default: return "";
+            }
+        }
+
+        /// <summary>解析 D 命令的内存行: 地址 → 字节</summary>
+        public static List<KeyValuePair<ushort, byte[]>> ParseDump(string text)
+        {
+            var list = new List<KeyValuePair<ushort, byte[]>>();
+            if (string.IsNullOrEmpty(text)) return list;
+            foreach (Match m in RxDump.Matches(text))
+            {
+                ushort addr = Convert.ToUInt16(m.Groups[1].Value, 16);
+                string[] tok = m.Groups[2].Value.Split(
+                    new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                var bytes = new byte[tok.Length];
+                for (int i = 0; i < tok.Length; i++)
+                    bytes[i] = Convert.ToByte(tok[i], 16);
+                list.Add(new KeyValuePair<ushort, byte[]>(addr, bytes));
+            }
+            return list;
+        }
+
+        /// <summary>解析 L 命令的结束提示, 返回 null 表示没找到</summary>
+        public static string ParseLoadedRange(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return null;
+            const string key = "装载完成, 地址范围 ";
+            int i = text.IndexOf(key, StringComparison.Ordinal);
+            if (i < 0) return null;
+            string s = text.Substring(i + key.Length).Trim();
+            int nl = s.IndexOfAny(new[] { '\r', '\n' });
+            return nl >= 0 ? s.Substring(0, nl) : s;
+        }
+
+        /// <summary>识别监控程序报的错</summary>
+        public static string DetectError(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return null;
+            if (text.IndexOf("参数错误", StringComparison.Ordinal) >= 0)
+                return "参数错误(地址须在 0000-FFFF 线性范围内)";
+            if (text.IndexOf("命令无法识别", StringComparison.Ordinal) >= 0)
+                return "命令无法识别";
+            if (text.IndexOf("HEX 记录错误", StringComparison.Ordinal) >= 0)
+                return "HEX 记录错误";
+            if (text.IndexOf("断点设置失败", StringComparison.Ordinal) >= 0)
+                return "断点设置失败: 该地址不可写";
+            if (text.IndexOf("已中止", StringComparison.Ordinal) >= 0)
+                return "已中止";
+            return null;
+        }
+
+        /// <summary>去掉命令回显的头部（第一行），日志里更干净</summary>
+        public static string StripEcho(string reply, string command)
+        {
+            if (string.IsNullOrEmpty(reply)) return reply;
+            string s = reply.Replace("\r\n", "\n");
+            string head = command.Replace("\r\n", "\n");
+            if (s.StartsWith(head, StringComparison.Ordinal))
+                s = s.Substring(head.Length);
+            return s.TrimStart('\n');
+        }
+    }
+}

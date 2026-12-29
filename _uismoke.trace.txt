@@ -1,0 +1,30 @@
+08:45:28.807 open C:\Users\cxhus\Doubao\chats\2026-12-26\new-chat-2\BL2000_IDE\samples\sum5.asm
+08:45:28.819 build
+08:45:29.032 build done
+08:45:29.035 download
+08:45:29.115 download done
+08:47:09.294 open C:\Users\cxhus\Doubao\chats\2026-12-26\new-chat-2\BL2000_IDE\samples\sum5.asm
+08:47:09.421 build
+08:47:10.479 build done
+08:47:10.489 download
+08:47:10.773 download done
+08:47:44.149 open C:\Users\cxhus\Doubao\chats\2026-12-26\new-chat-2\BL2000_IDE\samples\sum5.asm
+08:47:44.280 build
+08:47:45.944 build done
+08:47:45.946 download
+08:47:46.024 download done
+11:26:30.152 open C:\Users\cxhus\Doubao\chats\2026-12-26\new-chat-2\BL2000_IDE\samples\sum5.asm
+11:26:30.196 build
+11:26:30.855 build done
+11:26:30.859 download
+11:26:30.992 download done
+11:28:26.846 open C:\Users\cxhus\Doubao\chats\2026-12-26\new-chat-2\BL2000_IDE\samples\sum5.asm
+11:28:26.854 build
+11:28:27.030 build done
+11:28:27.031 download
+11:28:27.084 download done
+11:28:44.157 open C:\Users\cxhus\Doubao\chats\2026-12-26\new-chat-2\BL2000_IDE\samples\sum5.asm
+11:28:44.171 build
+11:28:44.347 build done
+11:28:44.348 download
+11:28:44.401 download done

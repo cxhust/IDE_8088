@@ -1,0 +1,79 @@
+BL2000 BDM IDE v1.2 自测记录
+生成时间: 2026-12-29
+编译: csc v4.0.30319  net48  WinForms  codepage 65001
+测试环境: 演示模式(MockMonitor) + 真调 demo\nasm.exe 编译 samples\sum5.asm
+说明: uismoke 新增 5 条配色断言(工具栏/表头/日志/状态栏/行号栏), 共 57 条
+
+---- selftest (exit 0) ----
+=== BL2000 IDE 自测 ===
+[1] SHOW_REGS 解析
+  PASS  解析到 13 个寄存器
+  PASS  SP=7FFE
+  PASS  IP=2000
+  PASS  FLAGS=0202
+  PASS  标志串 NV UP EI PL NZ NA PO NC
+[2] 停机原因
+  PASS  单步
+  PASS  断点
+  PASS  NMI
+  PASS  越过
+  PASS  无停机
+[3] D 内存行
+  PASS  2 行
+  PASS  首行 2000 且 16 字节
+  PASS  次行首字节 11
+[4] 装载结果 / 错误
+  PASS  地址范围
+  PASS  参数错误
+  PASS  无法识别
+  PASS  正常无错
+[5] Intel HEX 生成与回读
+  PASS  1 行
+  PASS  内容 :03000000010203F7
+  PASS  回读 3 字节
+  PASS  回读值正确
+  PASS  40 字节 -> 3 行
+  PASS  首行地址 2000
+  PASS  第三行 8 字节
+  PASS  每行 <= 60 字符(BDM 行缓冲上限)
+[6] 演示模式全流程
+  PASS  R 应答以 BDM> 结尾
+  PASS  R 可解析
+  PASS  T 停机为单步
+  PASS  T 后 IP=2001
+  PASS  D 有内容
+  PASS  L 装载成功
+  PASS  非法命令报错
+[7] lst 地址映射
+  PASS  解析到地址条目
+  PASS  CMD_R 行有地址
+  PASS  偏移 0716 反查回 1681 行
+
+结果: 35 通过, 0 失败
+
+---- uismoke (exit 0) ----
+=== BL2000 IDE 界面冒烟测试 ===
+  PASS  窗口已创建并显示
+  PASS  标题包含 BL2000
+  PASS  编辑器控件存在
+  PASS  寄存器表 13 行
+  PASS  页签数 = 4
+  PASS  日志控件存在
+  PASS  工具栏是深蓝底
+  PASS  寄存器表头是深蓝底
+  PASS  日志窗是深色终端底
+  PASS  状态栏是深蓝底
+  PASS  行号栏有高度(Dock=Left 修好)
+  PASS  端口列表含演示模式
+  PASS  已进入演示模式
+  PASS  打开后无乱码(UTF-8 无 BOM 被正确识别)
+  PASS  NASM 编译成功
+  PASS  生成 .bin 非空
+  PASS  lst 映射到源行
+  PASS  下载完成
+  PASS  单步后 IP=2001
+  PASS  寄存器已填满(SP=7FFE)
+  PASS  内存视图有 dump 行
+  PASS  断点被记录
+
+结果: 22 通过, 0 失败

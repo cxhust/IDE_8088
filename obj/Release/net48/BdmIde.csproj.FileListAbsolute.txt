@@ -1,0 +1,6 @@
+C:\Users\cxhus\Doubao\chats\2026-12-26\new-chat-2\BL2000_IDE\obj\Release\net48\BdmIde.csproj.AssemblyReference.cache
+C:\Users\cxhus\Doubao\chats\2026-12-26\new-chat-2\BL2000_IDE\obj\Release\net48\BdmIde.GeneratedMSBuildEditorConfig.editorconfig
+C:\Users\cxhus\Doubao\chats\2026-12-26\new-chat-2\BL2000_IDE\obj\Release\net48\BdmIde.csproj.CoreCompileInputs.cache
+C:\Users\cxhus\Doubao\chats\2026-12-26\new-chat-2\BL2000_IDE\bin\Release\net48\BdmIde.exe.config
+C:\Users\cxhus\Doubao\chats\2026-12-26\new-chat-2\BL2000_IDE\bin\Release\net48\BdmIde.exe
+C:\Users\cxhus\Doubao\chats\2026-12-26\new-chat-2\BL2000_IDE\obj\Release\net48\BdmIde.exe

@@ -1,0 +1,1346 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.IO.Ports;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+
+namespace BdmIde
+{
+    internal sealed class AppSettings
+    {
+        public string NasmPath = "";
+        public string LastFile = "";
+        public string Port = "";
+        public int Baud = 9600;
+        public int LoadBase = 0x2000;
+        public int BytesPerLine = 16;
+
+        private static string IniPath
+        {
+            get
+            {
+                string dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BdmIde");
+                Directory.CreateDirectory(dir);
+                return Path.Combine(dir, "settings.ini");
+            }
+        }
+
+        public static AppSettings Load()
+        {
+            var s = new AppSettings();
+            try
+            {
+                if (!File.Exists(IniPath)) return s;
+                foreach (string line in File.ReadAllLines(IniPath, Encoding.UTF8))
+                {
+                    int k = line.IndexOf('=');
+                    if (k <= 0) continue;
+                    string key = line.Substring(0, k).Trim();
+                    string val = line.Substring(k + 1).Trim();
+                    switch (key)
+                    {
+                        case "NasmPath": s.NasmPath = val; break;
+                        case "LastFile": s.LastFile = val; break;
+                        case "Port": s.Port = val; break;
+                        case "Baud": int.TryParse(val, out s.Baud); break;
+                        case "LoadBase": s.LoadBase = ParseHex(val, 0x2000); break;
+                        case "BytesPerLine": int.TryParse(val, out s.BytesPerLine); break;
+                    }
+                }
+            }
+            catch { }
+            if (s.Baud <= 0) s.Baud = 9600;
+            if (s.BytesPerLine < 1 || s.BytesPerLine > 32) s.BytesPerLine = 16;
+            return s;
+        }
+
+        public void Save()
+        {
+            try
+            {
+                var sb = new StringBuilder();
+                sb.AppendLine("NasmPath=" + NasmPath);
+                sb.AppendLine("LastFile=" + LastFile);
+                sb.AppendLine("Port=" + Port);
+                sb.AppendLine("Baud=" + Baud);
+                sb.AppendLine("LoadBase=" + LoadBase.ToString("X4"));
+                sb.AppendLine("BytesPerLine=" + BytesPerLine);
+                File.WriteAllText(IniPath, sb.ToString(), Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        public static int ParseHex(string s, int def)
+        {
+            int v;
+            if (int.TryParse(s, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out v)) return v;
+            return def;
+        }
+    }
+
+    public sealed class MainForm : Form
+    {
+        //--------------------------------------------------------------------
+        private readonly AppSettings _cfg;
+        private IMonitor _mon;
+        private BuildResult _build;
+        private string _path = "";
+        private bool _dirty;
+        private Encoding _enc = Encoding.GetEncoding(936);   // 当前文件编码, 保存时沿用
+        private bool _busy;
+        private ushort _base;
+        private readonly List<int> _breakLines = new List<int>();
+        private int _hlLine = -1;
+
+        // 控件
+        private RichTextBox _edit;
+        private LineGutter _gutter;
+        private MenuStrip _menu;
+        private ToolStrip _tool;
+        private ToolStripComboBox _cbPort;
+        private ToolStripComboBox _cbBaud;
+        private ToolStripTextBox _tbBase;
+        private ToolStripButton _btnConnect, _btnBuild, _btnLoad, _btnStep, _btnRun;
+        private TabControl _tabs;
+        private DataGridView _grid;
+        private Label _lblFlags;
+        private ComboBox _cbReg;
+        private TextBox _tbRegVal;
+        private TextBox _tbMemAddr, _tbMemLen, _tbMem;
+        private TextBox _tbLog;
+        private ListBox _lstBreak;
+        private StatusStrip _status;
+        private ToolStripStatusLabel _lblState, _lblInfo;
+        private SplitContainer _split;
+
+        //--------------------------------------------------------------------
+        public MainForm()
+        {
+            _cfg = AppSettings.Load();
+            _base = (ushort)_cfg.LoadBase;
+
+            Text = "BL2000 8088 IDE 调试工作台  v1.2   (NASM + 串口 + BDM 单步/断点)";
+            Font = new Font("Microsoft YaHei UI", 9F);
+            Size = new Size(1200, 780);
+            MinimumSize = new Size(940, 620);
+            StartPosition = FormStartPosition.CenterScreen;
+            KeyPreview = true;
+
+            BuildUi();
+            LoadCfgToUi();
+
+            Log("BL2000 8088 IDE 已启动。");
+            Log("流程: 打开 .asm → 编译(F7) → 连接串口 → 下载(F8) → 单步(F10) / 运行(F5)。");
+            Log("提示: 未接板子时可在端口里选「(演示模式)」走一遍界面流程。");
+
+            if (_cfg.LastFile.Length > 0 && File.Exists(_cfg.LastFile)) OpenFile(_cfg.LastFile);
+        }
+
+        //====================================================================
+        // 界面
+        //====================================================================
+        private void BuildUi()
+        {
+            _menu = BuildMenu();
+            _tool = BuildToolbar();
+            _status = BuildStatus();
+
+            _edit = new RichTextBox
+            {
+                Dock = DockStyle.Fill,
+                Font = new Font("Consolas", 11.25F),
+                WordWrap = false,
+                ScrollBars = RichTextBoxScrollBars.Both,
+                AcceptsTab = true,
+                HideSelection = false,
+                BorderStyle = BorderStyle.None,
+                BackColor = Color.FromArgb(253, 253, 253)
+            };
+            _edit.TextChanged += (s, e) => { _dirty = true; _gutter.Invalidate(); UpdateTitle(); };
+            _edit.VScroll += (s, e) => _gutter.Invalidate();
+            _edit.Resize += (s, e) => _gutter.Invalidate();
+            _edit.KeyDown += EditKeyDown;
+
+            _gutter = new LineGutter();
+            _gutter.Attach(_edit);
+            _gutter.BreakToggle += line => ToggleBreak(line);
+
+            var left = new Panel { Dock = DockStyle.Fill, Padding = new Padding(0), BackColor = Skin.BluePale };
+            _gutter.Dock = DockStyle.Left;          // 行号栏贴左侧, 高度自动填满
+            _gutter.Width = 54;
+            left.Controls.Add(_edit);                // 先加 Dock=Fill 的, 再加 Dock=Left 的, 否则 Fill 会吃掉整块
+            left.Controls.Add(_gutter);
+
+            _split = new SplitContainer
+            {
+                Dock = DockStyle.Fill,
+                Orientation = Orientation.Vertical,
+                SplitterWidth = 6,
+                BackColor = Skin.Navy
+            };
+            _split.Panel1.Controls.Add(left);
+            _split.Panel2.Controls.Add(BuildTabs());
+            _split.SizeChanged += (s, e) =>
+            {
+                try
+                {
+                    if (_split.Width > 500)
+                        _split.SplitterDistance = Math.Max(380, _split.Width - 460);
+                }
+                catch { }
+            };
+
+            Controls.Add(_split);
+            Controls.Add(_tool);
+            Controls.Add(_menu);
+            Controls.Add(_status);
+            MainMenuStrip = _menu;
+
+            ApplySkin();
+        }
+
+        private MenuStrip BuildMenu()
+        {
+            var m = new MenuStrip { Dock = DockStyle.Top };
+
+            var file = new ToolStripMenuItem("文件(&F)");
+            file.DropDownItems.Add(Item("新建(&N)", Keys.Control | Keys.N, (s, e) => NewFile()));
+            file.DropDownItems.Add(Item("打开(&O)...", Keys.Control | Keys.O, (s, e) => DoOpen()));
+            file.DropDownItems.Add(Item("保存(&S)", Keys.Control | Keys.S, (s, e) => SaveFile(false)));
+            file.DropDownItems.Add(Item("另存为(&A)...", Keys.None, (s, e) => SaveFile(true)));
+            file.DropDownItems.Add(new ToolStripSeparator());
+            file.DropDownItems.Add(Item("退出(&X)", Keys.None, (s, e) => Close()));
+
+            var build = new ToolStripMenuItem("编译(&B)");
+            build.DropDownItems.Add(Item("编译 NASM(&C)    F7", Keys.None, (s, e) => DoBuild()));
+            build.DropDownItems.Add(Item("串口下载(&D)     F8", Keys.None, (s, e) => DoDownload()));
+            build.DropDownItems.Add(new ToolStripSeparator());
+            build.DropDownItems.Add(Item("选择 nasm.exe...", Keys.None, (s, e) => PickNasm()));
+            build.DropDownItems.Add(Item("设置装载地址...", Keys.None, (s, e) => PickBase()));
+            build.DropDownItems.Add(Item("每行数据字节数...", Keys.None, (s, e) => PickLineWidth()));
+
+            var dbg = new ToolStripMenuItem("调试(&D)");
+            dbg.DropDownItems.Add(Item("连接 / 断开", Keys.None, (s, e) => DoConnect()));
+            dbg.DropDownItems.Add(Item("读全部寄存器    F2", Keys.None, (s, e) => DoReadRegs()));
+            dbg.DropDownItems.Add(new ToolStripSeparator());
+            dbg.DropDownItems.Add(Item("单步 T          F10", Keys.None, (s, e) => DoStep("T")));
+            dbg.DropDownItems.Add(Item("越过 CALL/INT P", Keys.None, (s, e) => DoStep("P")));
+            dbg.DropDownItems.Add(Item("运行 G          F5", Keys.None, (s, e) => DoRun()));
+            dbg.DropDownItems.Add(new ToolStripSeparator());
+            dbg.DropDownItems.Add(Item("切换断点        F9", Keys.None, (s, e) => ToggleBreakCur()));
+            dbg.DropDownItems.Add(Item("清空全部断点", Keys.None, (s, e) => ClearBreaks()));
+            dbg.DropDownItems.Add(Item("如何停止运行?", Keys.None, (s, e) => ShowStopHelp()));
+
+            var help = new ToolStripMenuItem("帮助(&H)");
+            help.DropDownItems.Add(Item("BDM 命令速查", Keys.None, (s, e) => ShowCommands()));
+            help.DropDownItems.Add(Item("关于", Keys.None, (s, e) => ShowAbout()));
+
+            m.Items.Add(file);
+            m.Items.Add(build);
+            m.Items.Add(dbg);
+            m.Items.Add(help);
+            return m;
+        }
+
+        private static ToolStripMenuItem Item(string text, Keys keys, EventHandler h)
+        {
+            var it = new ToolStripMenuItem(text);
+            if (keys != Keys.None) it.ShortcutKeys = keys;
+            it.Click += h;
+            return it;
+        }
+
+        private ToolStrip BuildToolbar()
+        {
+            var t = new ToolStrip
+            {
+                Dock = DockStyle.Top,
+                GripStyle = ToolStripGripStyle.Hidden,
+                ImageScalingSize = new Size(16, 16),
+                Padding = new Padding(4, 2, 4, 2)
+            };
+
+            t.Items.Add(new ToolStripLabel("端口"));
+            _cbPort = new ToolStripComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 130 };
+            t.Items.Add(_cbPort);
+
+            var refresh = new ToolStripButton("↻") { ToolTipText = "刷新串口列表" };
+            refresh.Click += (s, e) => RefreshPorts();
+            t.Items.Add(refresh);
+
+            _btnConnect = new ToolStripButton("连接") { ToolTipText = "连接/断开监控程序串口" };
+            _btnConnect.Click += (s, e) => DoConnect();
+            t.Items.Add(_btnConnect);
+
+            t.Items.Add(new ToolStripLabel("波特"));
+            _cbBaud = new ToolStripComboBox { DropDownStyle = ComboBoxStyle.DropDown, Width = 70, Text = "9600" };
+            _cbBaud.Items.AddRange(new object[] { "9600", "19200", "38400" });
+            t.Items.Add(_cbBaud);
+
+            t.Items.Add(new ToolStripLabel("装载@"));
+            _tbBase = new ToolStripTextBox { Width = 60, Text = "2000" };
+            t.Items.Add(_tbBase);
+
+            t.Items.Add(new ToolStripSeparator());
+
+            _btnBuild = new ToolStripButton("编译 F7") { ToolTipText = "调用 NASM 汇编当前文件" };
+            _btnBuild.Click += (s, e) => DoBuild();
+            t.Items.Add(_btnBuild);
+
+            _btnLoad = new ToolStripButton("下载 F8") { ToolTipText = "用 L 命令把 .bin 以 Intel HEX 送进板子" };
+            _btnLoad.Click += (s, e) => DoDownload();
+            t.Items.Add(_btnLoad);
+
+            t.Items.Add(new ToolStripSeparator());
+
+            _btnStep = new ToolStripButton("单步 F10") { ToolTipText = "发 T 命令, 执行一条指令" };
+            _btnStep.Click += (s, e) => DoStep("T");
+            t.Items.Add(_btnStep);
+
+            _btnRun = new ToolStripButton("运行 F5") { ToolTipText = "发 G 命令, 带上当前断点" };
+            _btnRun.Click += (s, e) => DoRun();
+            t.Items.Add(_btnRun);
+
+            return t;
+        }
+
+        private StatusStrip BuildStatus()
+        {
+            _lblState = new ToolStripStatusLabel("未连接") { BorderSides = ToolStripStatusLabelBorderSides.Right };
+            _lblInfo = new ToolStripStatusLabel("就绪") { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
+            var s = new StatusStrip { Dock = DockStyle.Bottom };
+            s.Items.Add(_lblState);
+            s.Items.Add(_lblInfo);
+            return s;
+        }
+
+        private Control BuildTabs()
+        {
+            _tabs = new TabControl { Dock = DockStyle.Fill };
+
+            // --- 寄存器 ---
+            var tabReg = new TabPage("寄存器");
+            _grid = new DataGridView
+            {
+                Dock = DockStyle.Fill,
+                AllowUserToAddRows = false,
+                AllowUserToDeleteRows = false,
+                AllowUserToResizeRows = false,
+                RowHeadersVisible = false,
+                ReadOnly = true,
+                SelectionMode = DataGridViewSelectionMode.FullRowSelect,
+                MultiSelect = false,
+                BackgroundColor = Color.White,
+                BorderStyle = BorderStyle.None,
+                Font = new Font("Consolas", 10.5F),
+                AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill
+            };
+            _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "寄存器", FillWeight = 40 });
+            _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "值", FillWeight = 60 });
+            foreach (string n in RegisterSet.Names) _grid.Rows.Add(n, "----");
+            _grid.CellDoubleClick += (s, e) => { if (e.RowIndex >= 0) PickRegValue(e.RowIndex); };
+
+            var regBottom = new Panel { Dock = DockStyle.Bottom, Height = 96, Padding = new Padding(6) };
+            _lblFlags = new Label
+            {
+                Dock = DockStyle.Top,
+                Height = 22,
+                Text = "FLAGS = ----",
+                Font = new Font("Consolas", 10F)
+            };
+            var regRow = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
+            regRow.Controls.Add(new Label { Text = "寄存器", AutoSize = true, Margin = new Padding(0, 6, 4, 0) });
+            _cbReg = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 66 };
+            _cbReg.Items.AddRange(RegisterSet.Names);
+            _cbReg.SelectedIndex = 0;
+            regRow.Controls.Add(_cbReg);
+            regRow.Controls.Add(new Label { Text = "值(HEX)", AutoSize = true, Margin = new Padding(10, 6, 4, 0) });
+            _tbRegVal = new TextBox { Width = 60, Font = new Font("Consolas", 10F), MaxLength = 4 };
+            regRow.Controls.Add(_tbRegVal);
+            var btnWrite = new Button { Text = "写入", Width = 58, Height = 26, Margin = new Padding(6, 2, 0, 0) };
+            btnWrite.Click += (s, e) => DoWriteReg();
+            regRow.Controls.Add(btnWrite);
+            var btnRead = new Button { Text = "读回", Width = 58, Height = 26, Margin = new Padding(6, 2, 0, 0) };
+            btnRead.Click += (s, e) => DoReadRegs();
+            regRow.Controls.Add(btnRead);
+
+            regBottom.Controls.Add(regRow);
+            regBottom.Controls.Add(_lblFlags);
+
+            tabReg.Controls.Add(_grid);
+            tabReg.Controls.Add(regBottom);
+
+            // --- 内存 ---
+            var tabMem = new TabPage("内存");
+            var memTop = new Panel { Dock = DockStyle.Top, Height = 34, Padding = new Padding(6, 4, 6, 0) };
+            var flow = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
+            flow.Controls.Add(new Label { Text = "地址", AutoSize = true, Margin = new Padding(0, 7, 3, 0) });
+            _tbMemAddr = new TextBox { Width = 66, Text = "2000", Font = new Font("Consolas", 10F) };
+            flow.Controls.Add(_tbMemAddr);
+            flow.Controls.Add(new Label { Text = "长度", AutoSize = true, Margin = new Padding(8, 7, 3, 0) });
+            _tbMemLen = new TextBox { Width = 54, Text = "80", Font = new Font("Consolas", 10F) };
+            flow.Controls.Add(_tbMemLen);
+            var btnMem = new Button { Text = "读取 D", Width = 76, Height = 24, Margin = new Padding(8, 3, 0, 0) };
+            btnMem.Click += (s, e) => DoReadMem();
+            flow.Controls.Add(btnMem);
+            memTop.Controls.Add(flow);
+
+            _tbMem = new TextBox
+            {
+                Dock = DockStyle.Fill,
+                Multiline = true,
+                ReadOnly = true,
+                ScrollBars = ScrollBars.Both,
+                WordWrap = false,
+                Font = new Font("Consolas", 10.5F),
+                BackColor = Color.White
+            };
+            tabMem.Controls.Add(_tbMem);
+            tabMem.Controls.Add(memTop);
+
+            // --- 断点 ---
+            var tabBrk = new TabPage("断点");
+            _lstBreak = new ListBox { Dock = DockStyle.Fill, Font = new Font("Consolas", 10.5F) };
+            _lstBreak.DoubleClick += (s, e) => { if (_lstBreak.SelectedIndex >= 0) { GotoLine(_breakLines[_lstBreak.SelectedIndex], true); } };
+            var brkBottom = new Panel { Dock = DockStyle.Bottom, Height = 40, Padding = new Padding(6) };
+            var bDel = new Button { Text = "删除选中", Width = 84, Height = 28, Dock = DockStyle.Left };
+            bDel.Click += (s, e) =>
+            {
+                if (_lstBreak.SelectedIndex < 0) return;
+                _breakLines.RemoveAt(_lstBreak.SelectedIndex);
+                RefreshBreakList();
+            };
+            var bClr = new Button { Text = "清空", Width = 64, Height = 28, Dock = DockStyle.Left, Margin = new Padding(6) };
+            bClr.Click += (s, e) => ClearBreaks();
+            brkBottom.Controls.Add(bClr);
+            brkBottom.Controls.Add(bDel);
+            tabBrk.Controls.Add(_lstBreak);
+            tabBrk.Controls.Add(brkBottom);
+
+            // --- 日志 ---
+            var tabLog = new TabPage("日志");
+            _tbLog = new TextBox
+            {
+                Dock = DockStyle.Fill,
+                Multiline = true,
+                ReadOnly = true,
+                ScrollBars = ScrollBars.Vertical,
+                WordWrap = false,
+                Font = new Font("Consolas", 9.75F),
+                BackColor = Color.FromArgb(250, 250, 250)
+            };
+            var logBottom = new Panel { Dock = DockStyle.Bottom, Height = 40, Padding = new Padding(6) };
+            var bLogClr = new Button { Text = "清空日志", Width = 84, Height = 28, Dock = DockStyle.Left };
+            bLogClr.Click += (s, e) => _tbLog.Clear();
+            var bCopy = new Button { Text = "复制全部", Width = 84, Height = 28, Dock = DockStyle.Left };
+            bCopy.Click += (s, e) => { try { Clipboard.SetText(_tbLog.Text); } catch { } };
+            logBottom.Controls.Add(bCopy);
+            logBottom.Controls.Add(bLogClr);
+            tabLog.Controls.Add(_tbLog);
+            tabLog.Controls.Add(logBottom);
+
+            _tabs.TabPages.Add(tabReg);
+            _tabs.TabPages.Add(tabMem);
+            _tabs.TabPages.Add(tabBrk);
+            _tabs.TabPages.Add(tabLog);
+            return _tabs;
+        }
+
+        //====================================================================
+        // 蓝色调皮肤
+        //====================================================================
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            ApplyBlueTitleBar();
+        }
+
+        /// <summary>让系统标题栏也变深蓝 (Win11 支持; 老系统调用失败无副作用)</summary>
+        private void ApplyBlueTitleBar()
+        {
+            try
+            {
+                int caption = Skin.Navy.R | (Skin.Navy.G << 8) | (Skin.Navy.B << 16);  // COLORREF 是 BGR
+                DwmSetWindowAttribute(Handle, 35, ref caption, 4);   // DWMWA_CAPTION_COLOR
+                int white = 0x00FFFFFF;
+                DwmSetWindowAttribute(Handle, 36, ref white, 4);     // DWMWA_TEXT_COLOR
+                int dark = 1;
+                DwmSetWindowAttribute(Handle, 20, ref dark, 4);      // DWMWA_USE_IMMERSIVE_DARK_MODE
+            }
+            catch { }
+        }
+
+        private void ApplySkin()
+        {
+            // ---- 窗体 ----
+            BackColor = Skin.BluePale;
+            ForeColor = Skin.Text;
+
+            // ---- 菜单栏 / 工具栏 / 状态栏：换蓝色渲染器 ----
+            var r = new ToolStripProfessionalRenderer(new BlueColorTable());
+            r.RoundedEdges = false;
+
+            _menu.Renderer = r;
+            _menu.BackColor = Skin.Navy;
+            _menu.ForeColor = Skin.TextOnDark;
+            _menu.Font = new Font("Microsoft YaHei UI", 9.5F);
+            foreach (ToolStripItem it in _menu.Items)
+            {
+                it.ForeColor = Skin.TextOnDark;
+                var mi = it as ToolStripMenuItem;
+                if (mi != null) StyleDropDown(mi);
+            }
+
+            _tool.Renderer = r;
+            _tool.BackColor = Skin.Navy;
+            _tool.ForeColor = Skin.TextOnDark;
+            foreach (ToolStripItem it in _tool.Items)
+            {
+                if (it is ToolStripSeparator) continue;
+                it.ForeColor = Skin.TextOnDark;
+                var b = it as ToolStripButton;
+                if (b != null) b.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold);
+            }
+
+            _status.Renderer = r;
+            _status.BackColor = Skin.NavyDeep;
+            _status.ForeColor = Skin.TextOnDark;
+            _status.SizingGrip = false;
+            _lblState.ForeColor = Skin.TextOnDark;
+            _lblInfo.ForeColor = Skin.TextOnDark;
+            _lblState.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold);
+
+            // 工具栏里的输入框 / 下拉框
+            _cbPort.ComboBox.FlatStyle = FlatStyle.Flat;
+            _cbPort.ComboBox.BackColor = Color.White;
+            _cbPort.ComboBox.ForeColor = Skin.Text;
+            _cbBaud.ComboBox.FlatStyle = FlatStyle.Flat;
+            _cbBaud.ComboBox.BackColor = Color.White;
+            _cbBaud.ComboBox.ForeColor = Skin.Text;
+            _tbBase.BackColor = Color.White;
+            _tbBase.ForeColor = Skin.Text;
+
+            // ---- 代码编辑区 ----
+            _edit.BackColor = Skin.Code;
+            _edit.ForeColor = Skin.Text;
+            _edit.BorderStyle = BorderStyle.None;
+
+            // ---- 右侧页签：自绘蓝色标签 ----
+            _tabs.DrawMode = TabDrawMode.OwnerDrawFixed;
+            _tabs.SizeMode = TabSizeMode.Fixed;
+            _tabs.ItemSize = new Size(78, 26);
+            _tabs.Appearance = TabAppearance.Normal;
+            _tabs.DrawItem -= TabsDrawItem;
+            _tabs.DrawItem += TabsDrawItem;
+            foreach (TabPage p in _tabs.TabPages)
+            {
+                p.BackColor = Skin.BluePale;
+                p.ForeColor = Skin.Text;
+            }
+
+            // ---- 寄存器表 ----
+            _grid.BackgroundColor = Skin.BluePale;
+            _grid.GridColor = Skin.BlueEdge;
+            _grid.EnableHeadersVisualStyles = false;      // 不关掉这行表头会退回系统灰
+            _grid.ColumnHeadersDefaultCellStyle.BackColor = Skin.Navy;
+            _grid.ColumnHeadersDefaultCellStyle.ForeColor = Skin.TextOnDark;
+            _grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = Skin.Navy;
+            _grid.ColumnHeadersDefaultCellStyle.SelectionForeColor = Skin.TextOnDark;
+            _grid.ColumnHeadersDefaultCellStyle.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold);
+            _grid.ColumnHeadersDefaultCellStyle.Padding = new Padding(4, 2, 0, 2);
+            _grid.ColumnHeadersHeight = 26;
+            _grid.DefaultCellStyle.BackColor = Skin.Code;
+            _grid.DefaultCellStyle.ForeColor = Skin.Text;
+            _grid.DefaultCellStyle.SelectionBackColor = Skin.Blue;
+            _grid.DefaultCellStyle.SelectionForeColor = Color.White;
+            _grid.AlternatingRowsDefaultCellStyle.BackColor = Skin.BluePale;
+            _grid.AlternatingRowsDefaultCellStyle.ForeColor = Skin.Text;
+            _grid.AlternatingRowsDefaultCellStyle.SelectionBackColor = Skin.Blue;
+            _grid.AlternatingRowsDefaultCellStyle.SelectionForeColor = Color.White;
+            _grid.RowHeadersDefaultCellStyle.BackColor = Skin.BluePale;
+
+            _lblFlags.ForeColor = Skin.Navy;
+            _lblFlags.Font = new Font("Consolas", 10F, FontStyle.Bold);
+
+            // ---- 内存窗 / 日志窗 / 断点列表 ----
+            _tbMem.BackColor = Skin.Code;
+            _tbMem.ForeColor = Skin.Text;
+            _tbLog.BackColor = Skin.Terminal;             // 日志做成深蓝终端
+            _tbLog.ForeColor = Skin.TerminalTx;
+            _lstBreak.BackColor = Skin.Code;
+            _lstBreak.ForeColor = Skin.Text;
+
+            // ---- 其余面板 / 标签 / 按钮 ----
+            Skin.Paint(this);
+            _lblFlags.ForeColor = Skin.Navy;              // Paint 会覆盖 Label, 这里再钉一次
+            _gutter.BackColor = Skin.BluePale;
+        }
+
+        /// <summary>下拉菜单里的每一项用深蓝字 (它们坐在浅底上), 分隔线跟着调</summary>
+        private static void StyleDropDown(ToolStripMenuItem mi)
+        {
+            foreach (ToolStripItem it in mi.DropDownItems)
+            {
+                it.ForeColor = Skin.Text;
+                var sub = it as ToolStripMenuItem;
+                if (sub != null) StyleDropDown(sub);
+            }
+            mi.DropDown.BackColor = Color.FromArgb(247, 251, 255);
+        }
+
+        /// <summary>自绘页签: 选中的深蓝底白字, 未选中的淡蓝底深蓝字</summary>
+        private void TabsDrawItem(object sender, DrawItemEventArgs e)
+        {
+            if (e.Index < 0 || e.Index >= _tabs.TabPages.Count) return;
+            Rectangle b = e.Bounds;
+            bool sel = (e.Index == _tabs.SelectedIndex);
+
+            using (var br = new SolidBrush(sel ? Skin.Navy : Skin.BlueLight))
+                e.Graphics.FillRectangle(br, b);
+
+            using (var pen = new Pen(Skin.NavyDeep))
+                e.Graphics.DrawRectangle(pen, b.Left, b.Top, b.Width - 1, b.Height - 1);
+
+            if (sel)
+            {
+                using (var br2 = new SolidBrush(Skin.Blue))
+                    e.Graphics.FillRectangle(br2, b.Left + 1, b.Top + 1, b.Width - 2, 3);
+            }
+
+            TextRenderer.DrawText(e.Graphics, _tabs.TabPages[e.Index].Text, _tabs.Font, b,
+                sel ? Skin.TextOnDark : Skin.Text,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        }
+
+        //====================================================================
+        // 配置与端口
+        //====================================================================
+        private void LoadCfgToUi()
+        {
+            RefreshPorts();
+            _cbBaud.Text = _cfg.Baud.ToString(CultureInfo.InvariantCulture);
+            _tbBase.Text = _base.ToString("X4");
+            _tbBase.Leave += (s, e) =>
+            {
+                _base = (ushort)AppSettings.ParseHex(_tbBase.Text.Trim(), _base);
+                _tbBase.Text = _base.ToString("X4");
+            };
+        }
+
+        private void RefreshPorts()
+        {
+            string keep = _cbPort.SelectedItem as string;
+            _cbPort.Items.Clear();
+            _cbPort.Items.Add("(演示模式)");
+            foreach (string p in SerialPort.GetPortNames())
+                _cbPort.Items.Add(p);
+            if (keep != null && _cbPort.Items.Contains(keep)) _cbPort.SelectedItem = keep;
+            else if (_cfg.Port.Length > 0 && _cbPort.Items.Contains(_cfg.Port)) _cbPort.SelectedItem = _cfg.Port;
+            else _cbPort.SelectedIndex = _cbPort.Items.Count > 1 ? 1 : 0;
+        }
+
+        //====================================================================
+        // 文件
+        //====================================================================
+        private void NewFile()
+        {
+            if (!ConfirmDiscard()) return;
+            _edit.Clear();
+            _path = ""; _dirty = false; _build = null;
+            _enc = Encoding.GetEncoding(936);
+            _breakLines.Clear(); RefreshBreakList();
+            HighlightLine(-1);
+            UpdateTitle();
+        }
+
+        private void DoOpen()
+        {
+            if (!ConfirmDiscard()) return;
+            using (var d = new OpenFileDialog
+            {
+                Filter = "汇编源文件 (*.asm)|*.asm|所有文件 (*.*)|*.*",
+                Title = "打开汇编源文件"
+            })
+            {
+                if (d.ShowDialog(this) != DialogResult.OK) return;
+                OpenFile(d.FileName);
+            }
+        }
+
+        private void OpenFile(string path)
+        {
+            try
+            {
+                _enc = DetectEncoding(path);
+                _edit.Text = File.ReadAllText(path, _enc);
+                _path = path;
+                _dirty = false;
+                _cfg.LastFile = path;
+                _build = null;
+                HighlightLine(-1);
+                UpdateTitle();
+                Log("已打开 " + path);
+                _gutter.SetBreaks(_breakLines);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("打开失败: " + ex.Message, "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private static Encoding DetectEncoding(string path)
+        {
+            var head = new byte[4];
+            int n;
+            using (var fs = File.OpenRead(path)) n = fs.Read(head, 0, 4);
+
+            if (n >= 3 && head[0] == 0xEF && head[1] == 0xBB && head[2] == 0xBF) return new UTF8Encoding(true);
+            if (n >= 2 && head[0] == 0xFF && head[1] == 0xFE) return Encoding.Unicode;
+            if (n >= 2 && head[0] == 0xFE && head[1] == 0xFF) return Encoding.BigEndianUnicode;
+            if (n >= 2 && head[0] == 0x3B && head[1] == 0x00) return Encoding.Unicode;   // "; " 宽字符
+
+            // 无 BOM: 先按严格 UTF-8 试解, 失败才回退 GBK。避免把 UTF-8 中文当 GBK 读成乱码
+            try
+            {
+                byte[] all = File.ReadAllBytes(path);
+                new UTF8Encoding(false, true).GetString(all);
+                return new UTF8Encoding(false);      // 有效 UTF-8, 写回时不加 BOM
+            }
+            catch (DecoderFallbackException)
+            {
+                return Encoding.GetEncoding(936);    // ANSI/GBK, NASM 能直接吃
+            }
+        }
+
+        private bool SaveFile(bool asNew)
+        {
+            if (asNew || _path.Length == 0)
+            {
+                using (var d = new SaveFileDialog
+                {
+                    Filter = "汇编源文件 (*.asm)|*.asm|所有文件 (*.*)|*.*",
+                    FileName = _path.Length > 0 ? Path.GetFileName(_path) : "main.asm"
+                })
+                {
+                    if (d.ShowDialog(this) != DialogResult.OK) return false;
+                    _path = d.FileName;
+                }
+            }
+            try
+            {
+                File.WriteAllText(_path, _edit.Text, _enc);   // 沿用打开时的编码, 不擅自转码
+                _dirty = false;
+                UpdateTitle();
+                Log("已保存 " + _path);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("保存失败: " + ex.Message, "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return false;
+            }
+        }
+
+        private bool ConfirmDiscard()
+        {
+            if (!_dirty) return true;
+            var r = MessageBox.Show("当前文件有改动, 是否保存?", "BL2000 IDE",
+                MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+            if (r == DialogResult.Cancel) return false;
+            if (r == DialogResult.Yes) return SaveFile(false);
+            return true;
+        }
+
+        private void UpdateTitle()
+        {
+            string name = _path.Length > 0 ? Path.GetFileName(_path) : "(未命名)";
+            Text = string.Format("BL2000 8088 IDE 调试工作台  v1.2  -  {0}{1}",
+                name, _dirty ? " *" : "");
+        }
+
+        //====================================================================
+        // 编译 / 下载
+        //====================================================================
+        private void PickNasm()
+        {
+            using (var d = new OpenFileDialog { Filter = "nasm.exe|nasm.exe|可执行文件 (*.exe)|*.exe" })
+            {
+                if (d.ShowDialog(this) != DialogResult.OK) return;
+                _cfg.NasmPath = d.FileName;
+                _cfg.Save();
+                Log("NASM 路径 = " + _cfg.NasmPath);
+            }
+        }
+
+        private void PickBase()
+        {
+            string s = Prompt("装载地址(HEX, 缺省 2000):", _base.ToString("X4"));
+            if (s == null) return;
+            int v = AppSettings.ParseHex(s.Trim(), -1);
+            if (v < 0 || v > 0xFFFF) { MessageBox.Show("地址必须是 0000-FFFF。"); return; }
+            _base = (ushort)v;
+            _tbBase.Text = _base.ToString("X4");
+        }
+
+        private void PickLineWidth()
+        {
+            string s = Prompt("每行数据字节数(1-32, 缺省 16, 越大越快但行越长):",
+                _cfg.BytesPerLine.ToString(CultureInfo.InvariantCulture));
+            if (s == null) return;
+            int v;
+            if (!int.TryParse(s.Trim(), out v) || v < 1 || v > 32) { MessageBox.Show("必须是 1-32。"); return; }
+            _cfg.BytesPerLine = v;
+            _cfg.Save();
+            Log("HEX 每行 " + v + " 字节(行长 " + (v * 2 + 11) + " 字符, 上限 60)。");
+        }
+
+        private void DoBuild()
+        {
+            if (_path.Length == 0)
+            {
+                if (!SaveFile(false)) return;
+            }
+            else if (_dirty)
+            {
+                SaveFile(false);
+            }
+
+            string src = _path;
+            string nasm = NasmBuilder.FindNasm(_cfg.NasmPath, Path.GetDirectoryName(src));
+            ushort b = _base;
+
+            RunIo<BuildResult>("编译", () => NasmBuilder.Build(nasm, src, b), r =>
+            {
+                _build = r;
+                Log("----------------------------------------------");
+                Log("$ " + r.CommandLine);
+                if (r.Message.Trim().Length > 0) Log(r.Message.TrimEnd());
+
+                if (!r.Ok)
+                {
+                    Log("[编译失败] " + r.ElapsedMs + " ms");
+                    if (r.FirstErrorLine > 0) GotoLine(r.FirstErrorLine, true);
+                    _lblInfo.Text = "编译失败";
+                    return;
+                }
+
+                Log(string.Format("[编译成功] {0} 字节, 装载 {1:X4}-{2:X4}, {3} 条源指令有地址, {4} ms",
+                    r.Binary.Length, _base, _base + r.Binary.Length - 1, r.Map.Count, r.ElapsedMs));
+                _lblInfo.Text = string.Format("编译成功: {0} 字节", r.Binary.Length);
+                RefreshBreakList();
+            }, ex =>
+            {
+                Log("[编译异常] " + ex.Message);
+            });
+        }
+
+        private void DoDownload()
+        {
+            if (_build == null || !_build.Ok || _build.Binary.Length == 0)
+            {
+                MessageBox.Show("请先成功编译一次。", "下载", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (!EnsureMonitor()) return;
+
+            var lines = IntelHex.ToLines(_build.Binary, _base, _cfg.BytesPerLine);
+            byte[] bin = _build.Binary;
+            int totalBytes = bin.Length;
+            ushort loadBase = _base;
+
+            RunIo<string>("下载",
+                () =>
+                {
+                    string all = _mon.LoadHex(lines, 1, (i, n) => Ui(() =>
+                        _lblInfo.Text = string.Format("下载 {0}/{1} 行", i, n)));
+
+                    string err = MonitorText.DetectError(all);
+                    if (err != null)
+                        throw new System.IO.IOException("下载失败: " + err +
+                            "\r\n完整往返记录已存到 %APPDATA%\\BdmIde\\last-download.log");
+
+                    // ---- 回读校验: 用 D 命令把刚写进去的内容读回来逐字节比对 ----
+                    string cmd = string.Format("D {0:X4} {1:X4}", loadBase, totalBytes);
+                    string dump = _mon.Execute(cmd, 8000);
+                    var items = MonitorText.ParseDump(dump);
+                    if (items.Count == 0)
+                        throw new System.IO.IOException("回读校验失败: D 命令没有返回可解析的内存行。\r\n" + dump);
+
+                    int compared = 0;
+                    foreach (var kv in items)
+                    {
+                        int off = kv.Key - loadBase;
+                        if (off < 0) continue;
+                        byte[] got = kv.Value;
+                        for (int k = 0; k < got.Length && off + k < totalBytes; k++)
+                        {
+                            if (got[k] != bin[off + k])
+                                throw new System.IO.IOException(string.Format(
+                                    "回读校验失败: 地址 {0:X4} 板上是 {1:X2}, 应该是 {2:X2}",
+                                    loadBase + off + k, got[k], bin[off + k]));
+                            compared++;
+                        }
+                    }
+                    if (compared == 0)
+                        throw new System.IO.IOException("回读校验失败: 读回的地址段与装载地址不重叠。\r\n" + dump);
+
+                    string range = MonitorText.ParseLoadedRange(all);
+                    return string.Format("[下载完成] {0} 字节 / {1} 行 HEX{2}; 回读校验通过 {3} 字节",
+                        totalBytes, lines.Length, range != null ? ", 地址范围 " + range : "", compared);
+                },
+                msg =>
+                {
+                    Log(msg);
+                    _lblInfo.Text = "下载完成 + 校验通过";
+                },
+                ex =>
+                {
+                    Log("[下载异常] " + ex.Message);
+                    _lblInfo.Text = "下载失败";
+                });
+        }
+
+        //====================================================================
+        // 连接
+        //====================================================================
+        private void DoConnect()
+        {
+            if (_busy) return;
+            if (_mon != null && _mon.IsOpen) { Disconnect(); return; }
+
+            string port = _cbPort.SelectedItem as string;
+            if (string.IsNullOrEmpty(port)) { MessageBox.Show("请先选择串口。"); return; }
+
+            if (port == "(演示模式)")
+            {
+                _mon = new MockMonitor();
+                _mon.Open("", 0);
+                _btnConnect.Text = "断开";
+                _lblState.Text = "演示模式(不接板子)";
+                Log("[演示模式] 应答文本与真实 BDM 一致, 但指令执行是模拟的。");
+                return;
+            }
+
+            int baud = 9600;
+            int.TryParse(_cbBaud.Text, out baud);
+            if (baud <= 0) baud = 9600;
+
+            var m = new SerialMonitor();
+            RunIo<string>("连接", () =>
+            {
+                m.Open(port, baud);
+                m.Sync(2500);
+                return "已连接 " + m.Name;
+            }, s =>
+            {
+                _mon = m;
+                _btnConnect.Text = "断开";
+                _lblState.Text = m.Name;
+                _cfg.Port = port; _cfg.Baud = baud; _cfg.Save();
+                Log(s);
+            }, ex =>
+            {
+                try { m.Dispose(); } catch { }
+                _lblState.Text = "未连接";
+                Log("[连接失败] " + ex.Message);
+            });
+        }
+
+        private void Disconnect()
+        {
+            try { if (_mon != null) _mon.Close(); } catch { }
+            _mon = null;
+            _btnConnect.Text = "连接";
+            _lblState.Text = "未连接";
+            Log("已断开。");
+        }
+
+        private bool EnsureMonitor()
+        {
+            if (_mon != null && _mon.IsOpen) return true;
+            MessageBox.Show("请先连接串口(或选「演示模式」)。", "未连接",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return false;
+        }
+
+        //====================================================================
+        // 调试动作
+        //====================================================================
+        private void DoReadRegs()
+        {
+            if (!EnsureMonitor()) return;
+            RunIo<string>("读寄存器", () => _mon.Execute("R", 10000), reply =>
+            {
+                Log("R →");
+                Log(MonitorText.StripEcho(reply, "R").Trim());
+                ApplyRegisters(reply, StopKind.None);
+            }, ex => Log("[读寄存器失败] " + ex.Message));
+        }
+
+        private void DoStep(string cmd)
+        {
+            if (!EnsureMonitor()) return;
+            RunIo<string>("单步 " + cmd, () => _mon.Execute(cmd, 20000), reply =>
+            {
+                string body = MonitorText.StripEcho(reply, cmd);
+                Log(cmd + " →");
+                Log(body.Trim());
+                ApplyRegisters(reply, MonitorText.ParseStop(reply));
+            }, ex => Log("[单步失败] " + ex.Message));
+        }
+
+        private void DoRun()
+        {
+            if (!EnsureMonitor()) return;
+
+            var addrs = new List<ushort>();
+            foreach (int line in _breakLines)
+            {
+                int off;
+                if (_build != null && _build.Ok && _build.Map.TryOffsetOfLine(line, out off))
+                    addrs.Add((ushort)(_base + off));
+            }
+            if (addrs.Count > 4)
+            {
+                MessageBox.Show("BDM 的 G 命令最多带 4 个断点。当前有效断点 " + addrs.Count + " 个。");
+                return;
+            }
+
+            var sb = new StringBuilder();
+            sb.AppendFormat("G ={0:X4}", _base);
+            foreach (ushort a in addrs) sb.AppendFormat(" {0:X4}", a);
+            string cmd = sb.ToString();
+
+            RunIo<string>("运行", () => _mon.Execute(cmd, 180000), reply =>
+            {
+                Log(cmd + " →");
+                Log(MonitorText.StripEcho(reply, cmd).Trim());
+                ApplyRegisters(reply, MonitorText.ParseStop(reply));
+            }, ex =>
+            {
+                Log("[运行失败] " + ex.Message);
+                Log("如果板子还在跑, 按面板 NMI 键让它停下来。");
+            });
+        }
+
+        private void DoWriteReg()
+        {
+            if (!EnsureMonitor()) return;
+            string name = _cbReg.SelectedItem as string;
+            string val = _tbRegVal.Text.Trim();
+            if (val.Length == 0) { MessageBox.Show("请输入 4 位十六进制值。"); return; }
+            int v = AppSettings.ParseHex(val, -1);
+            if (v < 0 || v > 0xFFFF) { MessageBox.Show("值必须是 0000-FFFF。"); return; }
+
+            string cmd = "R " + name + " " + v.ToString("X4");
+            RunIo<string>("写寄存器", () => _mon.Execute(cmd, 10000), reply =>
+            {
+                Log(cmd + " → " + MonitorText.StripEcho(reply, cmd).Trim());
+                ApplyRegisters(reply, StopKind.None);
+            }, ex => Log("[写寄存器失败] " + ex.Message));
+        }
+
+        private void DoReadMem()
+        {
+            if (!EnsureMonitor()) return;
+            string addr = _tbMemAddr.Text.Trim();
+            string len = _tbMemLen.Text.Trim();
+            int a = AppSettings.ParseHex(addr, -1);
+            if (a < 0) { MessageBox.Show("地址非法。"); return; }
+            int l = AppSettings.ParseHex(len, 0x80);
+            if (l <= 0) l = 0x80;
+            if (l > 0x400) l = 0x400;
+
+            string cmd = string.Format("D {0:X4} {1:X4}", a, l);
+            RunIo<string>("读内存", () => _mon.Execute(cmd, 15000), reply =>
+            {
+                string body = MonitorText.StripEcho(reply, cmd);
+                body = body.Replace(MonitorText.Prompt, "").TrimEnd();
+                _tbMem.Text = body;
+                Log(cmd + " → " + body.Split('\n').Length + " 行");
+            }, ex => Log("[读内存失败] " + ex.Message));
+        }
+
+        private void ApplyRegisters(string reply, StopKind stop)
+        {
+            RegisterSet rs = MonitorText.ParseRegisters(reply);
+            if (rs == null) return;
+
+            for (int i = 0; i < RegisterSet.Names.Length; i++)
+            {
+                string n = RegisterSet.Names[i];
+                _grid.Rows[i].Cells[1].Value = rs.Has(n) ? rs[n].ToString("X4") : "----";
+            }
+            _lblFlags.Text = string.Format("FLAGS = {0:X4}    {1}", rs.FlagWord, rs.FlagText);
+
+            int ip = rs["IP"];
+            int line = -1;
+            if (_build != null && _build.Ok)
+            {
+                int off = (ip - _base) & 0xFFFF;
+                if (off >= 0 && off < 0x10000) line = _build.Map.LineOfOffset(off);
+            }
+            HighlightLine(line);
+
+            string where = line > 0 ? string.Format("行 {0}", line) : "（不在源码范围）";
+            if (stop != StopKind.None)
+            {
+                _lblInfo.Text = string.Format("停机[{0}]  IP={1:X4} → {2}", MonitorText.StopText(stop), ip, where);
+                Log(string.Format("停机: {0}, IP={1:X4}, 对应 {2}", MonitorText.StopText(stop), ip, where));
+            }
+            else
+            {
+                _lblInfo.Text = string.Format("IP={0:X4} → {1}", ip, where);
+            }
+        }
+
+        //====================================================================
+        // 断点
+        //====================================================================
+        private void ToggleBreakCur()
+        {
+            int line = _edit.GetLineFromCharIndex(_edit.SelectionStart) + 1;
+            ToggleBreak(line);
+        }
+
+        private void ToggleBreak(int line)
+        {
+            if (line < 1) return;
+            if (_breakLines.Contains(line)) _breakLines.Remove(line);
+            else
+            {
+                if (_breakLines.Count >= 4)
+                {
+                    Log("[断点] BDM 的 G 最多 4 个断点, 请先删掉一个。");
+                    return;
+                }
+                _breakLines.Add(line);
+                _breakLines.Sort();
+            }
+            RefreshBreakList();
+        }
+
+        private void ClearBreaks()
+        {
+            _breakLines.Clear();
+            RefreshBreakList();
+        }
+
+        private void RefreshBreakList()
+        {
+            _lstBreak.Items.Clear();
+            foreach (int line in _breakLines)
+            {
+                int off;
+                if (_build != null && _build.Ok && _build.Map.TryOffsetOfLine(line, out off))
+                    _lstBreak.Items.Add(string.Format("行 {0,4}  →  {1:X4}", line, _base + off));
+                else
+                    _lstBreak.Items.Add(string.Format("行 {0,4}  →  (未编译, 无地址)", line));
+            }
+            _gutter.SetBreaks(_breakLines);
+        }
+
+        //====================================================================
+        // 编辑器辅助
+        //====================================================================
+        private void EditKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.F9) { ToggleBreakCur(); e.Handled = true; }
+            else if (e.KeyCode == Keys.F10) { DoStep("T"); e.Handled = true; }
+            else if (e.KeyCode == Keys.F5) { DoRun(); e.Handled = true; }
+            else if (e.KeyCode == Keys.F7) { DoBuild(); e.Handled = true; }
+            else if (e.KeyCode == Keys.F8) { DoDownload(); e.Handled = true; }
+            else if (e.KeyCode == Keys.F2) { DoReadRegs(); e.Handled = true; }
+        }
+
+        private void GotoLine(int line, bool scroll)
+        {
+            if (line < 1) return;
+            if (line > _edit.Lines.Length) return;
+            int idx = _edit.GetFirstCharIndexFromLine(line - 1);
+            if (idx < 0) return;
+            _edit.Select(idx, _edit.Lines[line - 1].Length);
+            if (scroll) _edit.ScrollToCaret();
+        }
+
+        private void HighlightLine(int line)
+        {
+            if (line == _hlLine) return;
+            int s0 = _edit.SelectionStart, l0 = _edit.SelectionLength;
+            if (_hlLine > 0) SetLineBack(_hlLine, Color.Empty);
+            _hlLine = line;
+            if (line > 0)
+            {
+                SetLineBack(line, Skin.LineHl);
+                _edit.Select(Math.Max(0, _edit.GetFirstCharIndexFromLine(line - 1)), 0);
+                _edit.ScrollToCaret();
+            }
+            _edit.Select(s0, l0);
+        }
+
+        private void SetLineBack(int line, Color c)
+        {
+            if (line < 1 || line > _edit.Lines.Length) return;
+            int idx = _edit.GetFirstCharIndexFromLine(line - 1);
+            if (idx < 0) return;
+            int len = _edit.Lines[line - 1].Length;
+            _edit.Select(idx, len > 0 ? len : 1);
+            try { _edit.SelectionBackColor = c; } catch { }
+        }
+
+        private void PickRegValue(int row)
+        {
+            string name = _grid.Rows[row].Cells[0].Value as string;
+            _cbReg.SelectedItem = name;
+            _tbRegVal.Text = (_grid.Rows[row].Cells[1].Value as string ?? "").Replace("----", "");
+            _tbRegVal.Focus();
+            _tbRegVal.SelectAll();
+        }
+
+        //====================================================================
+        // 杂项
+        //====================================================================
+        private void RunIo<T>(string what, Func<T> work, Action<T> ok, Action<Exception> fail = null)
+        {
+            if (_busy) { Log("[忙] 已忽略: " + what); return; }
+            _busy = true;
+            SetIoEnabled(false);
+            _lblInfo.Text = what + " ...";
+
+            Task.Run(() =>
+            {
+                T r = default(T);
+                Exception err = null;
+                try { r = work(); }
+                catch (Exception ex) { err = ex; }
+
+                Ui(() =>
+                {
+                    _busy = false;
+                    SetIoEnabled(true);
+                    if (err != null)
+                    {
+                        _lblInfo.Text = what + " 失败";
+                        if (fail != null) fail(err);
+                        else
+                        {
+                            Log("[" + what + " 失败] " + err.Message);
+                            MessageBox.Show(err.Message, what, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        }
+                        return;
+                    }
+                    _lblInfo.Text = "就绪";
+                    if (ok != null) ok(r);
+                });
+            });
+        }
+
+        private void SetIoEnabled(bool on)
+        {
+            _btnConnect.Enabled = on;
+            _btnBuild.Enabled = on;
+            _btnLoad.Enabled = on;
+            _btnStep.Enabled = on;
+            _btnRun.Enabled = on;
+            _cbPort.Enabled = on;
+        }
+
+        private void Ui(Action a)
+        {
+            if (IsDisposed) return;
+            if (InvokeRequired)
+            {
+                try { BeginInvoke(a); } catch { }
+            }
+            else a();
+        }
+
+        private void Log(string s)
+        {
+            Ui(() =>
+            {
+                if (_tbLog.TextLength > 400000) _tbLog.Clear();
+                _tbLog.AppendText(s.Replace("\r\n", "\n").Replace("\n", "\r\n") + "\r\n");
+            });
+        }
+
+        private static string Prompt(string label, string def)
+        {
+            using (var f = new Form())
+            {
+                f.Text = "BL2000 IDE";
+                f.FormBorderStyle = FormBorderStyle.FixedDialog;
+                f.StartPosition = FormStartPosition.CenterParent;
+                f.MinimizeBox = false; f.MaximizeBox = false;
+                f.ClientSize = new Size(360, 110);
+                f.Font = new Font("Microsoft YaHei UI", 9F);
+
+                var l = new Label { Text = label, Left = 12, Top = 14, Width = 336, Height = 32 };
+                var t = new TextBox { Left = 12, Top = 48, Width = 336, Text = def ?? "" };
+                var ok = new Button { Text = "确定", DialogResult = DialogResult.OK, Left = 192, Top = 76, Width = 74 };
+                var no = new Button { Text = "取消", DialogResult = DialogResult.Cancel, Left = 274, Top = 76, Width = 74 };
+
+                f.Controls.Add(l); f.Controls.Add(t); f.Controls.Add(ok); f.Controls.Add(no);
+                f.AcceptButton = ok; f.CancelButton = no;
+                return f.ShowDialog() == DialogResult.OK ? t.Text : null;
+            }
+        }
+
+        private void ShowStopHelp()
+        {
+            MessageBox.Show(
+                "BDM 没有「软件停止」命令: 一旦发出 G, 监控程序就在用户程序里, 串口不再响应。\r\n\r\n" +
+                "停止办法只有两个:\r\n" +
+                "  1) 按板子面板上的 NMI 按键(急停), 串口会回到 BDM> 并打印停机现场;\r\n" +
+                "  2) 事先用 G 带断点: G =2000 2100, 跑到 2100 自动停。\r\n\r\n" +
+                "本 IDE 的「运行」会自动携带你在断点页里设置的地址。",
+                "如何停止运行", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
+        private void ShowCommands()
+        {
+            MessageBox.Show(
+                "? 帮助           R 看/改寄存器     D 显示内存\r\n" +
+                "E 改内存         F 填充            M 搬移\r\n" +
+                "S 搜索           H 十六进制加减    G 运行(<=4 断点)\r\n" +
+                "T 单步           P 越过 CALL/INT   L 收 Intel HEX\r\n" +
+                "B 收裸二进制     I 读端口          O 写端口\r\n" +
+                "V 硬件自检(流水灯 + 数码管)\r\n\r\n" +
+                "地址写法: 2000 或 01F0:0100; 运行中按 NMI 停机",
+                "BDM 命令速查", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
+        private void ShowAbout()
+        {
+            MessageBox.Show(
+                "BL2000 8088 IDE 调试工作台  v1.0\r\n\r\n" +
+                "NASM 编译 → Intel HEX → 串口 9600-8N1 → BDM 监控程序\r\n" +
+                "支持: 单步 T / 越过 P / 运行 G(断点) / 寄存器 R / 内存 D\r\n" +
+                "      源码级当前行高亮(依据 .lst 地址映射)\r\n\r\n" +
+                "配套下位机: BL2000 ROM Bootloader + BDM 调试监控程序 V1.1",
+                "关于", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (!ConfirmDiscard()) { e.Cancel = true; return; }
+            try { if (_mon != null) _mon.Close(); } catch { }
+            _cfg.LastFile = _path;
+            _cfg.LoadBase = _base;
+            int baud;
+            int.TryParse(_cbBaud.Text, out baud);
+            if (baud > 0) _cfg.Baud = baud;
+            _cfg.Save();
+            base.OnFormClosing(e);
+        }
+    }
+}
