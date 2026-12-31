@@ -63,6 +63,7 @@ namespace BdmIde
         public string CommandLine = "";
         public byte[] Binary = new byte[0];
         public SourceMap Map = SourceMap.Empty;
+        public List<CodeLine> Code = new List<CodeLine>();   // 地址/机器码/源行 清单
         public string BinPath = "";
         public string LstPath = "";
         public int FirstErrorLine;      // 0 表示没有定位到行
@@ -73,7 +74,11 @@ namespace BdmIde
     public static class NasmBuilder
     {
         private static readonly Regex RxLst =
-            new Regex(@"^\s*(\d+)\s+([0-9A-Fa-f]{8})\s", RegexOptions.Compiled);
+            new Regex(@"^\s*(\d+)\s+([0-9A-Fa-f]{8})\s+(.*)$", RegexOptions.Compiled);
+
+        /// <summary>整行只有字节流(没有源码文本) → 这是数据折行的续行, 不能当源行地址</summary>
+        private static readonly Regex RxOnlyBytes =
+            new Regex(@"^[\s0-9A-Fa-f-]*$", RegexOptions.Compiled);
 
         private static readonly Regex RxErr =
             new Regex(@"^(.+?):(\d+):\s*(error|warning|fatal)\s*:\s*(.*)$",
@@ -214,6 +219,10 @@ namespace BdmIde
                     loadBase, loadBase + r.Binary.Length - 1);
             }
 
+            // 机器码清单(地址 + 字节 + 源行), 供"机器码"页显示
+            try { r.Code = CodeListing.Build(lst, asmPath, r.Binary); }
+            catch { r.Code = new List<CodeLine>(); }
+
             r.ElapsedMs = sw.ElapsedMilliseconds;
             return r;
         }
@@ -222,11 +231,20 @@ namespace BdmIde
         {
             var map = new SourceMap();
             string text = File.ReadAllText(lstPath, Encoding.GetEncoding(936));
+            int seq = 0;      // lst 输出行序号
+            int fold = 0;     // 到这里为止的数据折行数
             foreach (string line in text.Replace("\r\n", "\n").Split('\n'))
             {
+                seq++;
                 Match m = RxLst.Match(line);
                 if (!m.Success) continue;
-                int ln = int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
+
+                // 数据一次排不下时 NASM 会折行续写, 续行只有字节流、没有源码文本。
+                // 折行会让后面的"lst 行序号"比"源行号"多 1, 用 fold 补偿回来;
+                // 续行本身不记地址, 否则会顶掉紧随其后的真源行(变量地址少 1 字节)。
+                if (RxOnlyBytes.IsMatch(m.Groups[3].Value)) { fold++; continue; }
+
+                int ln = seq - fold;
                 int off = int.Parse(m.Groups[2].Value, NumberStyles.HexNumber,
                                     CultureInfo.InvariantCulture);
                 map.Add(ln, off);

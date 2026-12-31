@@ -66,6 +66,53 @@ internal static class Shot
         Application.DoEvents();
     }
 
+    // 给堆栈页造点内容: 模拟一次 CALL 之后栈上压着返回地址 2000
+    private static void SeedStack(Form f)
+    {
+        try
+        {
+            object mon = f.GetType().GetField("_mon", F).GetValue(f);
+            if (mon == null) return;
+            byte[] mem = mon.GetType().GetField("_mem", F).GetValue(mon) as byte[];
+            if (mem == null) return;
+            byte[] stk =
+            {
+                0x00, 0x00, 0x02, 0x02, 0x34, 0x12, 0x00, 0x20,
+                0x41, 0x42, 0x68, 0x69, 0x00, 0x00, 0x00, 0x00
+            };
+            Array.Copy(stk, 0, mem, 0x7FF0, stk.Length);
+            mon.GetType().GetMethod("Execute").Invoke(mon, new object[] { "R SP 7FF0", 1000 });
+            Console.WriteLine("stack seeded, SP=7FF0");
+        }
+        catch (Exception ex) { Console.WriteLine("seedstk: " + ex.Message); }
+        Application.DoEvents();
+    }
+
+    // call_demo 停在 level3 入口的现场(数值由 tools\test_call_demo.py 用 unicorn 跑出来)
+    //   SP=7FF8, 栈上依次压着 204A / 2045 / 201F 三个返回地址, IP 停在 level3 的 mov ax,0100h
+    private static void SeedCallScene(Form f)
+    {
+        try
+        {
+            object mon = f.GetType().GetField("_mon", F).GetValue(f);
+            if (mon == null) return;
+            byte[] mem = mon.GetType().GetField("_mem", F).GetValue(mon) as byte[];
+            if (mem != null)
+            {
+                byte[] stk = { 0x4A, 0x20, 0x45, 0x20, 0x1F, 0x20, 0x00, 0x00 };
+                Array.Copy(stk, 0, mem, 0x7FF8, stk.Length);
+            }
+            MethodInfo ex = mon.GetType().GetMethod("Execute");
+            ex.Invoke(mon, new object[] { "R SP 7FF8", 1000 });
+            ex.Invoke(mon, new object[] { "R IP 204E", 1000 });
+            string regs = (string)ex.Invoke(mon, new object[] { "R", 1000 });
+            Call(f, "ApplyRegisters", regs, BdmIde.StopKind.None);   // 刷寄存器页 + 黄色箭头
+            Console.WriteLine("call scene seeded: SP=7FF8 IP=204E");
+        }
+        catch (Exception ex) { Console.WriteLine("seedcall: " + ex.Message); }
+        Application.DoEvents();
+    }
+
     private static void Prepare(Form f)
     {
         object cfgObj = f.GetType().GetField("_cfg", F).GetValue(f);
@@ -91,6 +138,10 @@ internal static class Shot
         bool varMode = mode == "var";
         bool stepMode = mode == "step";
         bool rstMode = mode == "rst";
+        bool stackMode = mode == "stack";
+        bool callMode = mode == "call";
+        bool menuMode = mode == "menu";
+        bool codeMode = mode == "code";
 
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
@@ -110,15 +161,17 @@ internal static class Shot
             Call(f, "DoConnect");
             Call(f, "DoReadRegs");
 
-            if (varMode || stepMode || rstMode)
+            if (varMode || stepMode || rstMode || stackMode || callMode || codeMode)
             {
                 Prepare(f);
                 if (varMode) Call(f, "DoRefreshVars");
-                if (stepMode || rstMode)
+                if (stepMode || rstMode || codeMode)
                 {
                     Call(f, "DoStep", "T");
                     if (rstMode) Call(f, "DoReset");
                 }
+                if (stackMode) SeedStack(f);      // 切到堆栈页时会自动读一次
+                if (callMode) SeedCallScene(f);
             }
 
             if (readMem)
@@ -135,6 +188,23 @@ internal static class Shot
             var tabs = (TabControl)f.GetType().GetField("_tabs", F).GetValue(f);
             if (tabIdx >= 0 && tabs != null && tabIdx < tabs.TabPages.Count)
                 tabs.SelectedIndex = tabIdx;
+
+            if (codeMode)
+            {
+                // 先让机器码页显示出来(ListView 句柄建立后, 选中与淡黄底才会画), 再标记 IP 所在条
+                if (tabs != null) { tabs.SelectedIndex = 3; Application.DoEvents(); }
+                Call(f, "FillCode");
+                Call(f, "MarkIpCode");
+                Console.WriteLine("code page shown");
+            }
+
+            if (menuMode)
+            {
+                // 展开"文件"菜单, 让它成为真实弹出的窗口
+                var menu = f.GetType().GetField("_menu", F).GetValue(f) as MenuStrip;
+                var fm = menu != null && menu.Items.Count > 0 ? menu.Items[0] as ToolStripMenuItem : null;
+                if (fm != null) { fm.ShowDropDown(); Console.WriteLine("menu dropped"); }
+            }
         }
         catch (Exception ex) { Console.WriteLine("prep: " + ex.Message); }
 
@@ -165,6 +235,34 @@ internal static class Shot
                         IntPtr hdc = g.GetHdc();
                         PrintWindow(f.Handle, hdc, 2);
                         g.ReleaseHdc(hdc);
+                    }
+                }
+
+                // 菜单模式: 下拉窗口是独立顶层窗口, PrintWindow 主窗不含它, 单独抓再贴回原位
+                if (menuMode)
+                {
+                    var menu = f.GetType().GetField("_menu", F).GetValue(f) as MenuStrip;
+                    var fm = menu != null && menu.Items.Count > 0 ? menu.Items[0] as ToolStripMenuItem : null;
+                    if (fm != null && fm.DropDown != null)
+                    {
+                        IntPtr hdd = (IntPtr)typeof(Control).GetProperty("Handle").GetValue(fm.DropDown, null);
+                        RECT dr; GetWindowRect(hdd, out dr);
+                        int dw = dr.R - dr.L, dh = dr.B - dr.T;
+                        Console.WriteLine("dropdown " + dw + "x" + dh + " at " + (dr.L - r.L) + "," + (dr.T - r.T));
+                        if (dw > 0 && dh > 0)
+                        {
+                            using (var db = new Bitmap(dw, dh))
+                            {
+                                using (Graphics g2 = Graphics.FromImage(db))
+                                {
+                                    IntPtr h2 = g2.GetHdc();
+                                    PrintWindow(hdd, h2, 0);
+                                    g2.ReleaseHdc(h2);
+                                }
+                                using (Graphics g3 = Graphics.FromImage(bmp))
+                                    g3.DrawImage(db, dr.L - r.L, dr.T - r.T);
+                            }
+                        }
                     }
                 }
                 bmp.Save(outPath, ImageFormat.Png);

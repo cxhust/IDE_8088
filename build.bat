@@ -20,7 +20,7 @@ echo [1/2] compiling ...
         /r:System.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll ^
         /out:"bin\Release\BdmIde.exe" ^
         Program.cs Monitor\IMonitor.cs Monitor\MonitorText.cs Monitor\SerialMonitor.cs Monitor\MockMonitor.cs ^
-        Build\IntelHex.cs Build\NasmBuilder.cs Build\AsmSymbols.cs UI\Skin.cs UI\LineGutter.cs UI\MainForm.cs
+        Build\IntelHex.cs Build\NasmBuilder.cs Build\AsmSymbols.cs Build\TextEnc.cs Build\CodeListing.cs UI\Skin.cs UI\LineGutter.cs UI\MainForm.cs
 if errorlevel 1 goto :failed
 
 echo [2/2] done.

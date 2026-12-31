@@ -26,6 +26,15 @@
   PASS  一行 54 字符(窄面板也放得下)
   PASS  默认不带 ASCII 列
   PASS  勾上 ASCII 才出现竖线
+[3c] 堆栈视图(SS:SP 起按字显示)
+  PASS  表头 + 2 行数据
+  PASS  第 2 行 >7FF0 标栈顶
+  PASS  第 3 行不带标记 7FF8
+  PASS  小端取字: 0202 1234 2000
+  PASS  行尾带 ASCII 列
+  PASS  1 个字只出 1 行
+  PASS  7FF6=2000 被认作疑似返回地址
+  PASS  代码范围外不误报
 [4] 装载结果 / 错误
   PASS  地址范围
   PASS  参数错误
@@ -54,12 +63,12 @@
   PASS  偏移 0716 反查回 1681 行
 [8] 变量解析(源码 + lst 偏移)
   PASS  sum5 解析出 2 个变量
-  PASS  data 在 0019
-  PASS  data 占 5 字节
-  PASS  data 来自第 25 行
-  PASS  sum 在 001E
+  PASS  data 地址与 lst 里该行一致
+  PASS  data 是 5 个 dw = 10 字节
+  PASS  data 行号 = 源码里 data: 所在行(34)
+  PASS  sum 紧跟 data(data 跨 lst 续行也不差 1 字节)
   PASS  sum 是单/双字节标量(跟着 db/dw 走)
-  PASS  装到 2000 后 data 地址 2019
+  PASS  装到 2000 后 data 地址 = 2000+偏移
   PASS  纯标号不算变量, 得到 5 个
   PASS  times 4 dw = 8 字节
   PASS  字符串 'ABC',0 = 4 字节
@@ -73,16 +82,32 @@
   PASS  复位后 AX 清零
   PASS  复位后 SP=7FFE
   PASS  复位后 FLAGS=0202
+[10] 机器码清单(地址 + 机器码 + 源行)
+  PASS  清单: sum5 编译成功
+  PASS  清单: 条数 = lst 里的地址条目数
+  PASS  清单: 非空
+  PASS  清单: 首条偏移 0
+  PASS  清单: 首条是 mov si,imm16 (BE + 2 字节)
+  PASS  清单: 首条文本来自源码(含 mov)
+  PASS  清单: 每条都带机器码
+  PASS  清单: 机器码总长 = 镜像长度
+  PASS  清单: 找到 jmp 的近跳编码
+  PASS  清单: FindAt(偏移) 命中 jmp 这条
+  PASS  清单: FindAt(偏移+1) 仍在 jmp 这条内
+  PASS  清单: 字节超长记 +N
+  PASS  清单: 空字节串返回空串
 
-结果: 59 通过, 0 失败
+结果: 80 通过, 0 失败
 ---------------- uismoke ----------------
 === BL2000 IDE 界面冒烟测试 ===
   PASS  窗口已创建并显示
   PASS  标题包含 BL2000
   PASS  编辑器控件存在
   PASS  寄存器表 13 行
-  PASS  页签数 = 5
+  PASS  页签数 = 7
+  PASS  页签第 2 个是堆栈页
   PASS  页签里有变量页
+  PASS  页签里有机器码页
   PASS  日志控件存在
   PASS  工具栏是深蓝底
   PASS  寄存器表头是深蓝底
@@ -92,27 +117,45 @@
   PASS  端口列表含演示模式
   PASS  已进入演示模式
   PASS  打开后无乱码(UTF-8 无 BOM 被正确识别)
+  PASS  文件菜单有「打开文件路径」
+  PASS  文件菜单有「复制文件路径」
+  PASS  两项都在「另存为」之后、分隔线分组
+  PASS  「复制文件路径」把当前路径放进剪贴板
   PASS  NASM 编译成功
   PASS  生成 .bin 非空
   PASS  lst 映射到源行
   PASS  变量表列数 = 5
   PASS  变量表列出 2 个变量
   PASS  第一行是 data
-  PASS  data 地址 2019
-  PASS  data 占 5 字节
-  PASS  sum 地址 201E
+  PASS  data 地址落在 2000-20FF
+  PASS  data 字节数 = 5 个 dw = 10
+  PASS  sum 紧跟在 data 之后(相差 data 的字节数)
+  PASS  机器码表列数 = 4
+  PASS  机器码表已填充
+  PASS  首条地址 = 2000
+  PASS  首条机器码以 BE 开头
+  PASS  首条给了源行号
+  PASS  首条指令文本非空
+  PASS  每一行都有机器码
+  PASS  顶部信息写了装载地址与条数
   PASS  下载完成
   PASS  单步后 IP=2001
   PASS  寄存器已填满(SP=7FFE)
+  PASS  机器码页高亮条落在 IP 所在条(IP=2001 → 第 1 条)
   PASS  复位后 IP=2000
   PASS  复位后 AX=0000
   PASS  黄色箭头指向起点(第 11 行)
   PASS  状态栏提示已复位
   PASS  内存视图有 dump 行
   PASS  断点被记录
-  PASS  data 值为 11 22 33 44 55
+  PASS  data 值首字节 = 11h
   PASS  sum 值为全 0(初值 0, 随 db/dw 宽度)
+  PASS  堆栈页有内容
+  PASS  首行是列头(偏移 +0..+6)
+  PASS  栈顶偏移 = SP(7FFE)
+  PASS  状态行给出 SS:SP 与线性地址
+  PASS  默认 32 字 = 8 行(每行 4 字)
 
-结果: 35 通过, 0 失败
+结果: 55 通过, 0 失败
 
 ALL TESTS PASSED

@@ -1,5 +1,6 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
@@ -121,6 +122,14 @@ namespace BdmIde
         private DataGridView _gridVars;
         private Label _lblVarInfo;
         private List<AsmSymbol> _syms;              // 最近一次编译解析出的变量表
+        private TabPage _tabStack;                  // 堆栈页 (刷新时要判断它是否可见)
+        private TextBox _tbStack, _tbStackWords;    // 堆栈视图文本 / 显示字数
+        private Label _lblStackInfo;                // SS:SP 与疑似返回地址
+        private RegisterSet _lastRegs;              // 最近一次停机/复位的寄存器快照
+        private TabPage _tabCode;                   // 机器码页 (地址 + 机器码 + 源行)
+        private DataGridView _gridCode;             // 机器码清单
+        private Label _lblCodeInfo;                 // 装载地址 / 条数 / 当前 IP
+        private int _codeIpIndex = -1;              // 当前 IP 落在清单的第几行
         private StatusStrip _status;
         private ToolStripStatusLabel _lblState, _lblInfo;
         private SplitContainer _split;
@@ -131,7 +140,7 @@ namespace BdmIde
             _cfg = AppSettings.Load();
             _base = (ushort)_cfg.LoadBase;
 
-            Text = "BL2000 8088 IDE 调试工作台  v1.4   (NASM + 串口 + BDM 单步/断点)";
+            Text = "BL2000 8088 IDE 调试工作台  v1.7   (NASM + 串口 + BDM 单步/断点 + 堆栈/机器码)";
             Font = new Font("Microsoft YaHei UI", 9F);
             Size = new Size(1200, 780);
             MinimumSize = new Size(940, 620);
@@ -221,6 +230,9 @@ namespace BdmIde
             file.DropDownItems.Add(Item("保存(&S)", Keys.Control | Keys.S, (s, e) => SaveFile(false)));
             file.DropDownItems.Add(Item("另存为(&A)...", Keys.None, (s, e) => SaveFile(true)));
             file.DropDownItems.Add(new ToolStripSeparator());
+            file.DropDownItems.Add(Item("打开文件路径", Keys.Control | Keys.Shift | Keys.E, (s, e) => RevealFilePath()));
+            file.DropDownItems.Add(Item("复制文件路径", Keys.Control | Keys.Shift | Keys.C, (s, e) => CopyFilePath()));
+            file.DropDownItems.Add(new ToolStripSeparator());
             file.DropDownItems.Add(Item("退出(&X)", Keys.None, (s, e) => Close()));
 
             var build = new ToolStripMenuItem("编译(&B)");
@@ -236,6 +248,8 @@ namespace BdmIde
             dbg.DropDownItems.Add(Item("连接 / 断开", Keys.None, (s, e) => DoConnect()));
             dbg.DropDownItems.Add(Item("读全部寄存器    F2", Keys.None, (s, e) => DoReadRegs()));
             dbg.DropDownItems.Add(Item("刷新变量值      F6", Keys.None, (s, e) => DoRefreshVars()));
+            dbg.DropDownItems.Add(Item("堆栈观察        F3", Keys.None, (s, e) => { _tabs.SelectedTab = _tabStack; DoReadStack(); }));
+            dbg.DropDownItems.Add(Item("机器码窗口      F11", Keys.None, (s, e) => { _tabs.SelectedTab = _tabCode; FillCode(); MarkIpCode(); }));
             dbg.DropDownItems.Add(new ToolStripSeparator());
             dbg.DropDownItems.Add(Item("单步 T          F10", Keys.None, (s, e) => DoStep("T")));
             dbg.DropDownItems.Add(Item("越过 CALL/INT P", Keys.None, (s, e) => DoStep("P")));
@@ -389,6 +403,43 @@ namespace BdmIde
             tabReg.Controls.Add(_grid);
             tabReg.Controls.Add(regBottom);
 
+            // --- 堆栈 (SS:SP 起的一段, 按小端取字) ---
+            var tabStack = new TabPage("堆栈");
+            var stkTop = new Panel { Dock = DockStyle.Top, Height = 62, Padding = new Padding(6, 4, 6, 0) };
+            var sflow = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 28, WrapContents = false };
+            var btnStk = new Button { Text = "刷新 F3", Width = 84, Height = 24, Margin = new Padding(0, 3, 0, 0) };
+            btnStk.Click += (s, e) => DoReadStack();
+            sflow.Controls.Add(btnStk);
+            sflow.Controls.Add(new Label { Text = "字数", AutoSize = true, Margin = new Padding(8, 7, 3, 0) });
+            _tbStackWords = new TextBox { Width = 48, Text = "32", Font = new Font("Consolas", 10F), MaxLength = 4 };
+            _tbStackWords.Margin = new Padding(0, 3, 0, 0);
+            sflow.Controls.Add(_tbStackWords);
+            _lblStackInfo = new Label
+            {
+                Text = "点「刷新 F3」从 SS:SP 读一段栈, 首行带 > 的是栈顶(SP)",
+                Dock = DockStyle.Fill,
+                Height = 32,
+                TextAlign = ContentAlignment.TopLeft,
+                Font = new Font("Consolas", 9F),
+                ForeColor = Skin.TextDim
+            };
+            stkTop.Controls.Add(_lblStackInfo);
+            stkTop.Controls.Add(sflow);
+
+            _tbStack = new TextBox
+            {
+                Dock = DockStyle.Fill,
+                Multiline = true,
+                ReadOnly = true,
+                ScrollBars = ScrollBars.Both,
+                WordWrap = false,
+                Font = new Font("Consolas", 9.75F),
+                BackColor = Color.White
+            };
+            tabStack.Controls.Add(_tbStack);
+            tabStack.Controls.Add(stkTop);
+            _tabStack = tabStack;
+
             // --- 变量 (源码里的 db/dw/dd/times/resb 定义) ---
             var tabVar = new TabPage("变量");
             var varTop = new Panel { Dock = DockStyle.Top, Height = 36, Padding = new Padding(6, 4, 6, 0) };
@@ -431,6 +482,51 @@ namespace BdmIde
 
             tabVar.Controls.Add(_gridVars);
             tabVar.Controls.Add(varTop);
+
+            // --- 机器码 (地址 + 机器码 + 源行 + 指令) ---
+            _tabCode = new TabPage("机器码");
+            var codeTop = new Panel { Dock = DockStyle.Top, Height = 36, Padding = new Padding(6, 4, 6, 0) };
+            var cflow = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
+            var btnCodeRe = new Button { Text = "刷新 F11", Width = 84, Height = 25, Margin = new Padding(0, 3, 0, 0) };
+            btnCodeRe.Click += (s, e) => { FillCode(); MarkIpCode(); };
+            cflow.Controls.Add(btnCodeRe);
+            var btnCodeIp = new Button { Text = "定位 IP", Width = 72, Height = 25, Margin = new Padding(6, 3, 0, 0) };
+            btnCodeIp.Click += (s, e) => MarkIpCode();
+            cflow.Controls.Add(btnCodeIp);
+            _lblCodeInfo = new Label
+            {
+                Text = "先编译(F7): 这里列出每条指令的内存地址与机器码",
+                AutoSize = true,
+                Margin = new Padding(10, 8, 0, 0),
+                ForeColor = Skin.TextDim
+            };
+            cflow.Controls.Add(_lblCodeInfo);
+            codeTop.Controls.Add(cflow);
+
+            _gridCode = new DataGridView
+            {
+                Dock = DockStyle.Fill,
+                AllowUserToAddRows = false,
+                AllowUserToDeleteRows = false,
+                AllowUserToResizeRows = false,
+                RowHeadersVisible = false,
+                ReadOnly = true,
+                SelectionMode = DataGridViewSelectionMode.FullRowSelect,
+                MultiSelect = false,
+                BackgroundColor = Color.White,
+                BorderStyle = BorderStyle.None,
+                Font = new Font("Consolas", 10.5F),
+                AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
+                EnableHeadersVisualStyles = false,
+                ShowCellToolTips = true
+            };
+            _gridCode.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "地址", FillWeight = 52, SortMode = DataGridViewColumnSortMode.NotSortable });
+            _gridCode.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "机器码", FillWeight = 105, SortMode = DataGridViewColumnSortMode.NotSortable });
+            _gridCode.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "行", FillWeight = 34, SortMode = DataGridViewColumnSortMode.NotSortable });
+            _gridCode.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "指令", FillWeight = 160, SortMode = DataGridViewColumnSortMode.NotSortable });
+            _gridCode.CellDoubleClick += (s, e) => { if (e.RowIndex >= 0) GotoCodeLine(e.RowIndex); };
+            _tabCode.Controls.Add(_gridCode);
+            _tabCode.Controls.Add(codeTop);
 
             // --- 内存 ---
             var tabMem = new TabPage("内存");
@@ -511,10 +607,22 @@ namespace BdmIde
             tabLog.Controls.Add(logBottom);
 
             _tabs.TabPages.Add(tabReg);
+            _tabs.TabPages.Add(tabStack);
             _tabs.TabPages.Add(tabVar);
+            _tabs.TabPages.Add(_tabCode);
             _tabs.TabPages.Add(tabMem);
             _tabs.TabPages.Add(tabBrk);
             _tabs.TabPages.Add(tabLog);
+
+            // 第一次切到堆栈页, 已连接且还没有内容时自动读一次
+            _tabs.SelectedIndexChanged += (s, e) =>
+            {
+                if (_tabs.SelectedTab == _tabStack && _tbStack.TextLength == 0
+                    && _mon != null && _mon.IsOpen && !_busy) DoReadStack();
+                // 切到机器码页: 有编译结果而清单还是空的, 就地填一次
+                if (_tabs.SelectedTab == _tabCode && _gridCode != null && _gridCode.Rows.Count == 0)
+                { FillCode(); MarkIpCode(); }
+            };
             return _tabs;
         }
 
@@ -634,8 +742,9 @@ namespace BdmIde
             _grid.AlternatingRowsDefaultCellStyle.SelectionForeColor = Color.White;
             _grid.RowHeadersDefaultCellStyle.BackColor = Skin.BluePale;
 
-            // ---- 变量表: 与寄存器表同一套皮肤 ----
+            // ---- 变量表 / 机器码表: 与寄存器表同一套皮肤 ----
             StyleGrid(_gridVars);
+            StyleGrid(_gridCode);
 
             _lblFlags.ForeColor = Skin.Navy;
             _lblFlags.Font = new Font("Consolas", 10F, FontStyle.Bold);
@@ -647,9 +756,14 @@ namespace BdmIde
             _tbMem.Font = new Font("Consolas", 9.75F);    // 73 字符/行放得下, 不会被控件宽度挤断
             _tbLog.BackColor = Skin.Terminal;             // 日志做成深蓝终端
             _tbLog.ForeColor = Skin.TerminalTx;
+            _tbStack.BackColor = Skin.Code;               // 堆栈窗与内存窗同底色
+            _tbStack.ForeColor = Skin.Text;
+            _tbStack.WordWrap = false;
+            _tbStack.Font = new Font("Consolas", 9.75F);
             _lstBreak.BackColor = Skin.Code;
             _lstBreak.ForeColor = Skin.Text;
-
+            _gridCode.BackgroundColor = Skin.Code;          // 机器码清单: 与寄存器表同底色
+            
             // ---- 其余面板 / 标签 / 按钮 ----
             Skin.Paint(this);
             _lblFlags.ForeColor = Skin.Navy;              // Paint 会覆盖 Label, 这里再钉一次
@@ -802,26 +916,7 @@ namespace BdmIde
 
         private static Encoding DetectEncoding(string path)
         {
-            var head = new byte[4];
-            int n;
-            using (var fs = File.OpenRead(path)) n = fs.Read(head, 0, 4);
-
-            if (n >= 3 && head[0] == 0xEF && head[1] == 0xBB && head[2] == 0xBF) return new UTF8Encoding(true);
-            if (n >= 2 && head[0] == 0xFF && head[1] == 0xFE) return Encoding.Unicode;
-            if (n >= 2 && head[0] == 0xFE && head[1] == 0xFF) return Encoding.BigEndianUnicode;
-            if (n >= 2 && head[0] == 0x3B && head[1] == 0x00) return Encoding.Unicode;   // "; " 宽字符
-
-            // 无 BOM: 先按严格 UTF-8 试解, 失败才回退 GBK。避免把 UTF-8 中文当 GBK 读成乱码
-            try
-            {
-                byte[] all = File.ReadAllBytes(path);
-                new UTF8Encoding(false, true).GetString(all);
-                return new UTF8Encoding(false);      // 有效 UTF-8, 写回时不加 BOM
-            }
-            catch (DecoderFallbackException)
-            {
-                return Encoding.GetEncoding(936);    // ANSI/GBK, NASM 能直接吃
-            }
+            return TextEnc.Auto(path);      // 探测逻辑放在 Build\TextEnc.cs, 编译层与界面层共用
         }
 
         private bool SaveFile(bool asNew)
@@ -853,6 +948,63 @@ namespace BdmIde
             }
         }
 
+        //---------------------------------------------------------------
+        // 文件菜单: 打开文件路径(资源管理器定位) / 复制文件路径
+        //---------------------------------------------------------------
+        private void RevealFilePath()
+        {
+            if (_path.Length == 0 || !File.Exists(_path))
+            {
+                MessageBox.Show("当前文件还没有保存到磁盘。\r\n先「保存」(Ctrl+S), 再打开文件路径。",
+                    "打开文件路径", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            try
+            {
+                // /select 只定位并选中, 不启动文件本身; 路径带空格时用引号包住
+                Process.Start("explorer.exe", "/select,\"" + _path + "\"");
+                _lblInfo.Text = "已定位: " + Path.GetFileName(_path);
+                Log("[文件] 资源管理器定位 " + _path);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("无法打开资源管理器: " + ex.Message, "打开文件路径",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        private void CopyFilePath()
+        {
+            if (_path.Length == 0)
+            {
+                MessageBox.Show("当前文件还没有保存到磁盘, 没有路径可复制。\r\n先「保存」(Ctrl+S) 再试。",
+                    "复制文件路径", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            try
+            {
+                Clipboard.SetText(_path);
+                _lblInfo.Text = "已复制路径";
+                Log("[文件] 已复制路径 " + _path);
+            }
+            catch (Exception ex)
+            {
+                // 不弹窗打断: 剪贴板被别的程序占用时, 重试一次并只提示状态栏
+                try
+                {
+                    Clipboard.Clear();
+                    Clipboard.SetText(_path);
+                    _lblInfo.Text = "已复制路径(重试成功)";
+                    Log("[文件] 已复制路径(第二次尝试) " + _path);
+                }
+                catch (Exception ex2)
+                {
+                    _lblInfo.Text = "复制路径失败: 剪贴板被占用";
+                    Log("[文件] 复制路径失败: " + ex.Message + " / " + ex2.Message);
+                }
+            }
+        }
+
         private bool ConfirmDiscard()
         {
             if (!_dirty) return true;
@@ -866,7 +1018,7 @@ namespace BdmIde
         private void UpdateTitle()
         {
             string name = _path.Length > 0 ? Path.GetFileName(_path) : "(未命名)";
-            Text = string.Format("BL2000 8088 IDE 调试工作台  v1.4  -  {0}{1}",
+            Text = string.Format("BL2000 8088 IDE 调试工作台  v1.7  -  {0}{1}",
                 name, _dirty ? " *" : "");
         }
 
@@ -945,6 +1097,10 @@ namespace BdmIde
                 // 从源码 + lst 地址表解析数据变量(名字 / 地址 / 字节数)
                 _syms = AsmSymbols.Parse(src, r.Map, DetectEncoding(src));
                 RefreshVarGrid();
+
+                // 机器码页: 地址 / 机器码 / 源行
+                FillCode();
+                MarkIpCode();
             }, ex =>
             {
                 Log("[编译异常] " + ex.Message);
@@ -1120,6 +1276,105 @@ namespace BdmIde
             _edit.Focus();
         }
 
+        //====================================================================
+        // 机器码窗口: 每条指令的内存地址 + 机器码 + 源行
+        //====================================================================
+        private void FillCode()
+        {
+            if (_gridCode == null) return;
+            _gridCode.Rows.Clear();
+            _codeIpIndex = -1;
+            var code = (_build != null && _build.Ok) ? _build.Code : null;
+            if (code == null || code.Count == 0)
+            {
+                _lblCodeInfo.Text = (_build != null && !_build.Ok)
+                    ? "编译失败, 没有机器码可显示"
+                    : "先编译(F7): 这里列出每条指令的内存地址与机器码";
+                _lblCodeInfo.ForeColor = Skin.TextDim;
+                return;
+            }
+            foreach (CodeLine c in code)
+            {
+                int i = _gridCode.Rows.Add(AddrOf(c.Offset),
+                                           CodeListing.BytesToHex(c.Bytes, 6),
+                                           c.SrcLine,
+                                           c.Text);
+                // 完整内容挂在 ToolTip 上: 列窄时会截断, 悬停即可看全
+                _gridCode.Rows[i].Cells[1].ToolTipText = CodeListing.BytesToHex(c.Bytes, 64);
+                _gridCode.Rows[i].Cells[3].ToolTipText = c.Text;
+            }
+            _lblCodeInfo.ForeColor = Skin.Text;
+            _lblCodeInfo.Text = string.Format("装载 {0:X4} / {1} 条 / {2} 字节",
+                _base, code.Count, _build.Binary.Length);
+
+            // 不默认选中首行, 否则蓝色选中底会把 IP 的淡黄条盖掉
+            _gridCode.ClearSelection();
+            _gridCode.CurrentCell = null;
+        }
+
+        private string AddrOf(int offset)
+        {
+            return ((_base + offset) & 0xFFFF).ToString("X4");
+        }
+
+        /// <summary>把 IP 落在的那一条涂淡黄 + 加粗, 与行号栏的黄箭头呼应; 纯本地操作, 不发串口命令</summary>
+        private void MarkIpCode()
+        {
+            if (_gridCode == null || _build == null || !_build.Ok) return;
+            var code = _build.Code;
+            if (code == null || code.Count == 0 || _lastRegs == null) return;
+            if (_gridCode.Rows.Count != code.Count) return;      // 表还没按当前编译结果填好
+
+            int ip = _lastRegs["IP"];
+            int off = (ip - _base) & 0xFFFF;
+            int idx = -1;
+            for (int i = 0; i < code.Count; i++)
+            {
+                int a = code[i].Offset;
+                int nxt = i + 1 < code.Count ? code[i + 1].Offset : 0x10000;
+                if (off >= a && off < nxt) { idx = i; break; }
+            }
+
+            if (_codeIpIndex >= 0 && _codeIpIndex < _gridCode.Rows.Count)
+            {
+                DataGridViewRow old = _gridCode.Rows[_codeIpIndex];
+                old.DefaultCellStyle.BackColor = Color.Empty;
+                old.DefaultCellStyle.SelectionBackColor = Color.Empty;
+                old.DefaultCellStyle.SelectionForeColor = Color.Empty;
+                old.DefaultCellStyle.Font = null;
+            }
+            _codeIpIndex = idx;
+            if (idx < 0) return;
+
+            // 淡黄底 + 加粗: 选中/未选中都保持淡黄, 不会被蓝色选中底盖掉
+            DataGridViewRow row = _gridCode.Rows[idx];
+            row.DefaultCellStyle.BackColor = Skin.PcRow;
+            row.DefaultCellStyle.SelectionBackColor = Skin.PcRow;
+            row.DefaultCellStyle.SelectionForeColor = Skin.Text;
+            row.DefaultCellStyle.Font = new Font(_gridCode.Font, FontStyle.Bold);
+            try
+            {
+                if (_gridCode.FirstDisplayedScrollingRowIndex > idx + 4 || _gridCode.FirstDisplayedScrollingRowIndex < idx - 4)
+                    _gridCode.FirstDisplayedScrollingRowIndex = Math.Max(0, idx - 4);
+            }
+            catch { }
+            _lblCodeInfo.Text = string.Format("装载 {0:X4} / {1} 条 / IP {2:X4} 在第 {3} 条",
+                _base, code.Count, ip, idx + 1);
+        }
+
+        private void GotoCodeLine(int rowIndex)
+        {
+            if (_gridCode == null || _build == null || !_build.Ok) return;
+            var code = _build.Code;
+            if (code == null || rowIndex < 0 || rowIndex >= code.Count) return;
+            int line = code[rowIndex].SrcLine;
+            if (line < 1) return;
+            HighlightLine(line);
+            GotoLine(line, true);
+            _edit.Focus();
+            _lblInfo.Text = string.Format("{0} → 行 {1}", AddrOf(code[rowIndex].Offset), line);
+        }
+
         private void DoRefreshVars()
         {
             if (_build == null || !_build.Ok)
@@ -1223,6 +1478,99 @@ namespace BdmIde
             }
             if (truncated || b.Length > MAX) sb.Append(" ...");
             return sb.ToString();
+        }
+
+        //---------------------------------------------------------------
+        // 堆栈观察: 读 SS:SP 起的一段, 按字显示 (首行带 > 的是栈顶)
+        //---------------------------------------------------------------
+        private void DoReadStack()
+        {
+            if (!EnsureMonitor()) return;
+            RunIo<RegisterSet>("读寄存器",
+                () => MonitorText.ParseRegisters(_mon.Execute("R", 10000)),
+                rs =>
+                {
+                    if (rs == null)
+                    {
+                        Log("[堆栈] 寄存器应答解析失败, 请确认已连接");
+                        return;
+                    }
+                    _lastRegs = rs;
+                    FillStack(rs, false);
+                },
+                ex => Log("[堆栈] " + ex.Message));
+        }
+
+        /// <summary>读堆栈区并重画。quiet=true 用于停机后自动刷新: 只发一条 D, 不动状态栏</summary>
+        private void FillStack(RegisterSet rs, bool quiet)
+        {
+            if (rs == null || _tbStack == null) return;
+            int words = ParseCount(_tbStackWords.Text, 32, 256);
+            RunIo<StackView>("读堆栈",
+                () => BuildStackView(rs, words),
+                v =>
+                {
+                    _tbStack.Text = v.Text.TrimEnd();
+                    _lblStackInfo.Text = v.Info;
+                    if (!quiet) Log("[堆栈] " + v.Info);
+                },
+                ex => Log("[堆栈] " + ex.Message),
+                quiet);
+        }
+
+        private StackView BuildStackView(RegisterSet rs, int words)
+        {
+            ushort ss = rs["SS"], sp = rs["SP"];
+            int linear = ((ss << 4) + sp) & 0xFFFF;
+            int len = words * 2;
+            if (len > 0x10000 - linear) len = 0x10000 - linear;   // 栈跨段尾时截断
+
+            var v = new StackView();
+            v.Buf = ReadRange(linear, len);
+            v.Words = v.Buf.Length / 2;
+            v.Text = MonitorText.FormatStack(ss, sp, v.Buf, v.Words);
+            v.Info = string.Format("SS:SP={0:X4}:{1:X4} → 线性 {2:X4}\r\n{3} 字 / {4} 字节",
+                ss, sp, linear, v.Words, v.Buf.Length);
+
+            int codeLo = _base;
+            int codeHi = _base;
+            if (_build != null && _build.Ok && _build.Binary != null) codeHi = _base + _build.Binary.Length;
+            var sus = MonitorText.SuspectReturns(sp, v.Buf, v.Words, codeLo, codeHi);
+            if (sus.Count > 0)
+            {
+                var sb = new StringBuilder("  疑似返回地址: ");
+                for (int i = 0; i < sus.Count && i < 3; i++)
+                {
+                    if (i > 0) sb.Append(' ');
+                    sb.AppendFormat("{0:X4}", sus[i]);
+                }
+                if (sus.Count > 3) sb.Append(" ...");
+                v.Info += sb.ToString();
+            }
+            return v;
+        }
+
+        private sealed class StackView
+        {
+            public byte[] Buf;
+            public int Words;
+            public string Text;
+            public string Info;
+        }
+
+        /// <summary>字数: 十进制, 也容许 20h 这种十六进制写法; 出错回缺省值</summary>
+        private static int ParseCount(string s, int def, int max)
+        {
+            s = (s ?? "").Trim();
+            if (s.Length == 0) return def;
+            int v;
+            bool ok;
+            if (s.EndsWith("h", StringComparison.OrdinalIgnoreCase))
+                ok = int.TryParse(s.Substring(0, s.Length - 1), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out v);
+            else
+                ok = int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out v);
+            if (!ok || v <= 0) return def;
+            return Math.Min(v, max);
         }
 
         //---------------------------------------------------------------
@@ -1412,6 +1760,14 @@ namespace BdmIde
             {
                 _lblInfo.Text = string.Format("IP={0:X4} → {1}", ip, where);
             }
+
+            // 堆栈页看得见时, 停机/复位后顺手刷一下 (只多一条 D 命令, 不动状态栏)
+            _lastRegs = rs;
+            if (_tabStack != null && _tabs.SelectedTab == _tabStack && _mon != null && _mon.IsOpen && !_busy)
+                FillStack(rs, true);
+
+            // 机器码页的淡黄高亮条跟着 IP 走(纯本地, 不发命令)
+            try { if (_gridCode != null && _gridCode.Rows.Count > 0) MarkIpCode(); } catch { }
         }
 
         //====================================================================
@@ -1472,7 +1828,9 @@ namespace BdmIde
             else if (e.KeyCode == Keys.F8) { DoDownload(); e.Handled = true; }
             else if (e.KeyCode == Keys.F2) { DoReadRegs(); e.Handled = true; }
             else if (e.KeyCode == Keys.F6) { DoRefreshVars(); e.Handled = true; }
+            else if (e.KeyCode == Keys.F3) { _tabs.SelectedTab = _tabStack; DoReadStack(); e.Handled = true; }
             else if (e.KeyCode == Keys.F4) { DoReset(); e.Handled = true; }
+            else if (e.KeyCode == Keys.F11) { _tabs.SelectedTab = _tabCode; FillCode(); MarkIpCode(); e.Handled = true; }
         }
 
         private void GotoLine(int line, bool scroll)
@@ -1529,12 +1887,12 @@ namespace BdmIde
         //====================================================================
         // 杂项
         //====================================================================
-        private void RunIo<T>(string what, Func<T> work, Action<T> ok, Action<Exception> fail = null)
+        private void RunIo<T>(string what, Func<T> work, Action<T> ok, Action<Exception> fail = null, bool keepStatus = false)
         {
             if (_busy) { Log("[忙] 已忽略: " + what); return; }
             _busy = true;
             SetIoEnabled(false);
-            _lblInfo.Text = what + " ...";
+            if (!keepStatus) _lblInfo.Text = what + " ...";
 
             Task.Run(() =>
             {
@@ -1558,7 +1916,7 @@ namespace BdmIde
                         }
                         return;
                     }
-                    _lblInfo.Text = "就绪";
+                    if (!keepStatus) _lblInfo.Text = "就绪";
                     if (ok != null) ok(r);
                 });
             });
@@ -1643,9 +2001,10 @@ namespace BdmIde
         private void ShowAbout()
         {
             MessageBox.Show(
-                "BL2000 8088 IDE 调试工作台  v1.0\r\n\r\n" +
+                "BL2000 8088 IDE 调试工作台  v1.7\r\n\r\n" +
                 "NASM 编译 → Intel HEX → 串口 9600-8N1 → BDM 监控程序\r\n" +
                 "支持: 单步 T / 越过 P / 运行 G(断点) / 寄存器 R / 内存 D\r\n" +
+                "      变量观测(源码 db/dw) / 堆栈观察(SS:SP 起按字显示)\r\n" +
                 "      源码级当前行高亮(依据 .lst 地址映射)\r\n\r\n" +
                 "配套下位机: BL2000 ROM Bootloader + BDM 调试监控程序 V1.1",
                 "关于", MessageBoxButtons.OK, MessageBoxIcon.Information);

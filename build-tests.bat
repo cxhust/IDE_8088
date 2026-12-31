@@ -15,7 +15,7 @@ echo [1/3] selftest ...
         /r:System.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll ^
         /out:"tests\selftest.exe" ^
         tests\SelfTest.cs Monitor\IMonitor.cs Monitor\MonitorText.cs Monitor\MockMonitor.cs Monitor\SerialMonitor.cs ^
-        Build\IntelHex.cs Build\NasmBuilder.cs Build\AsmSymbols.cs
+        Build\IntelHex.cs Build\NasmBuilder.cs Build\AsmSymbols.cs Build\TextEnc.cs Build\CodeListing.cs
 if errorlevel 1 goto :failed
 
 echo [2/3] uismoke ...
@@ -23,7 +23,7 @@ echo [2/3] uismoke ...
         /r:System.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll ^
         /out:"tests\uismoke.exe" ^
         tests\UiSmoke.cs Monitor\IMonitor.cs Monitor\MonitorText.cs Monitor\MockMonitor.cs Monitor\SerialMonitor.cs ^
-        Build\IntelHex.cs Build\NasmBuilder.cs Build\AsmSymbols.cs UI\Skin.cs UI\LineGutter.cs UI\MainForm.cs
+        Build\IntelHex.cs Build\NasmBuilder.cs Build\AsmSymbols.cs Build\TextEnc.cs Build\CodeListing.cs UI\Skin.cs UI\LineGutter.cs UI\MainForm.cs
 if errorlevel 1 goto :failed
 
 echo.

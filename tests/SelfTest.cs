@@ -78,6 +78,33 @@ namespace BdmIde
             Check("默认不带 ASCII 列", fl.Length > 0 && fl[0].IndexOf('|') < 0, "");
             Check("勾上 ASCII 才出现竖线", MonitorText.FormatHexDump(half, 16, true).IndexOf('|') >= 0, "");
 
+            Console.WriteLine("[3c] 堆栈视图(SS:SP 起按字显示)");
+            byte[] stk =
+            {
+                0x00, 0x00, 0x02, 0x02, 0x34, 0x12, 0x00, 0x20,   // 0000 0202 1234 2000
+                0x41, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+            };
+            string st = MonitorText.FormatStack(0x0000, 0x7FF0, stk, 8);
+            string[] sl = st.Replace("\r\n", "\n").TrimEnd('\n').Split('\n');
+            Check("表头 + 2 行数据", sl.Length == 3, sl.Length.ToString());
+            Check("第 2 行 >7FF0 标栈顶", sl.Length > 1 && sl[1].StartsWith(">7FF0 ", StringComparison.Ordinal),
+                  sl.Length > 1 ? sl[1] : "");
+            Check("第 3 行不带标记 7FF8", sl.Length > 2 && sl[2].StartsWith(" 7FF8 ", StringComparison.Ordinal),
+                  sl.Length > 2 ? sl[2] : "");
+            Check("小端取字: 0202 1234 2000",
+                  sl.Length > 1 && sl[1].IndexOf("0000 0202 1234 2000", StringComparison.Ordinal) >= 0,
+                  sl.Length > 1 ? sl[1] : "");
+            Check("行尾带 ASCII 列", sl.Length > 1 && sl[1].IndexOf('|') > 0 && sl[1].EndsWith("|", StringComparison.Ordinal),
+                  sl.Length > 1 ? sl[1] : "");
+            Check("1 个字只出 1 行", MonitorText.FormatStack(0, 0x7FF0, stk, 1)
+                  .Replace("\r\n", "\n").TrimEnd('\n').Split('\n').Length == 2, "");
+
+            var sus = MonitorText.SuspectReturns(0x7FF0, stk, 8, 0x2000, 0x2400);
+            Check("7FF6=2000 被认作疑似返回地址", sus.Count == 1 && sus[0] == 0x7FF6,
+                  sus.Count.ToString());
+            Check("代码范围外不误报",
+                  MonitorText.SuspectReturns(0x7FF0, stk, 8, 0x3000, 0x3400).Count == 0, "");
+
             Console.WriteLine("[4] 装载结果 / 错误");
             Check("地址范围",
                 MonitorText.ParseLoadedRange("装载完成, 地址范围 0000-0002\r\n") == "0000-0002", "");
@@ -134,27 +161,37 @@ namespace BdmIde
             else Check("bdm.lst 存在", false, lst);
 
             Console.WriteLine("[8] 变量解析(源码 + lst 偏移)");
-            // 8a: 真实样本 samples\sum5.asm, 地址从 lst 查(这里手工给同值)
+            // 8a: 真实样本 samples\sum5.asm, 地址取自同目录的真实 lst(用户可能改过示例, 不写死)
             string sum5 = @"samples\sum5.asm";
-            if (File.Exists(sum5))
+            string sum5lst = @"samples\sum5.lst";
+            if (File.Exists(sum5) && File.Exists(sum5lst))
             {
-                var map2 = new SourceMap();
-                map2.Add(25, 0x19);
-                map2.Add(26, 0x1E);
+                SourceMap map2 = NasmBuilder.ParseLst(sum5lst);
                 var v = AsmSymbols.Parse(sum5, map2, new UTF8Encoding(false));
                 Check("sum5 解析出 2 个变量", v.Count == 2, v.Count.ToString());
                 if (v.Count == 2)
                 {
-                    Check("data 在 0019", v[0].Name == "data" && v[0].Offset == 0x19, v[0].Name + "@" + v[0].Offset.ToString("X4"));
-                    Check("data 占 5 字节", v[0].Size == 5, v[0].Size.ToString());
-                    Check("data 来自第 25 行", v[0].SrcLine == 25, v[0].SrcLine.ToString());
-                    Check("sum 在 001E", v[1].Name == "sum" && v[1].Offset == 0x1E,
-                          v[1].Name + "@" + v[1].Offset.ToString("X4"));
+                    int offData;
+                    Check("data 地址与 lst 里该行一致",
+                          map2.TryOffsetOfLine(v[0].SrcLine, out offData) && v[0].Offset == offData,
+                          v[0].Offset.ToString("X4"));
+                    Check("data 是 5 个 dw = 10 字节", v[0].Size == 10, v[0].Size.ToString());
+                    // 行号跟着源码走: 示例里加了子函数后会变, 不能写死
+                    int dataLine = 0;
+                    string[] src5 = File.ReadAllLines(sum5, new UTF8Encoding(false));
+                    for (int i = 0; i < src5.Length; i++)
+                        if (src5[i].TrimStart().StartsWith("data:", StringComparison.Ordinal)) { dataLine = i + 1; break; }
+                    Check("data 行号 = 源码里 data: 所在行(" + dataLine + ")",
+                          dataLine > 0 && v[0].SrcLine == dataLine, v[0].SrcLine.ToString());
+                    Check("sum 紧跟 data(data 跨 lst 续行也不差 1 字节)",
+                          v[1].Name == "sum" && v[1].Offset == v[0].Offset + v[0].Size,
+                          v[1].Offset.ToString("X4") + " vs " + (v[0].Offset + v[0].Size).ToString("X4"));
                     Check("sum 是单/双字节标量(跟着 db/dw 走)", v[1].Size == 1 || v[1].Size == 2, v[1].Size.ToString());
-                    Check("装到 2000 后 data 地址 2019", v[0].Addr(0x2000) == 0x2019, v[0].Addr(0x2000).ToString("X4"));
+                    Check("装到 2000 后 data 地址 = 2000+偏移",
+                          v[0].Addr(0x2000) == 0x2000 + v[0].Offset, v[0].Addr(0x2000).ToString("X4"));
                 }
             }
-            else Check("samples\\sum5.asm 存在", false, sum5);
+            else Check("samples\\sum5.asm 与 sum5.lst 存在", false, sum5 + " | " + sum5lst);
 
             // 8b: 各种伪指令 / times / equ 常量 / resb / 纯标号不算
             string tmp = Path.Combine(Path.GetTempPath(), "bdm_vars_selftest.asm");
@@ -212,6 +249,69 @@ namespace BdmIde
             Check("复位后 AX 清零", rsr != null && rsr["AX"] == 0, rsr == null ? "null" : rsr["AX"].ToString("X4"));
             Check("复位后 SP=7FFE", rsr != null && rsr["SP"] == 0x7FFE, rsr == null ? "null" : rsr["SP"].ToString("X4"));
             Check("复位后 FLAGS=0202", rsr != null && rsr.FlagWord == 0x0202, rsr == null ? "null" : rsr.FlagWord.ToString("X4"));
+
+            Console.WriteLine("[10] 机器码清单(地址 + 机器码 + 源行)");
+            {
+                string nasm2 = @"..\BL2000_Debug_Bootloader\demo\nasm.exe";
+                string s5 = @"samples\sum5.asm";
+                if (File.Exists(nasm2) && File.Exists(s5))
+                {
+                    // 复制到临时目录再编译, 不覆盖用户 samples 下的 .bin/.lst
+                    string dir = Path.Combine(Path.GetTempPath(), "bdm_code_selftest");
+                    try { if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch { }
+                    Directory.CreateDirectory(dir);
+                    string work = Path.Combine(dir, "sum5.asm");
+                    File.Copy(s5, work, true);
+
+                    BuildResult rb = NasmBuilder.Build(Path.GetFullPath(nasm2), work, 0x2000);
+                    Check("清单: sum5 编译成功", rb.Ok, rb.Message.Trim());
+                    Check("清单: 条数 = lst 里的地址条目数", rb.Code.Count == rb.Map.Count,
+                          rb.Code.Count + " vs " + rb.Map.Count);
+                    Check("清单: 非空", rb.Code.Count >= 8, rb.Code.Count.ToString());
+                    if (rb.Code.Count > 0)
+                    {
+                        CodeLine c0 = rb.Code[0];
+                        Check("清单: 首条偏移 0", c0.Offset == 0, c0.Offset.ToString("X4"));
+                        Check("清单: 首条是 mov si,imm16 (BE + 2 字节)",
+                              c0.Bytes.Length == 3 && c0.Bytes[0] == 0xBE,
+                              CodeListing.BytesToHex(c0.Bytes, 8));
+                        Check("清单: 首条文本来自源码(含 mov)",
+                              c0.Text.IndexOf("mov", StringComparison.OrdinalIgnoreCase) >= 0, c0.Text);
+                    }
+                    int tot = 0;
+                    bool allBytes = true;
+                    foreach (CodeLine c in rb.Code)
+                    {
+                        tot += c.Bytes.Length;
+                        if (c.Bytes.Length == 0) allBytes = false;
+                    }
+                    Check("清单: 每条都带机器码", allBytes, "");
+                    Check("清单: 机器码总长 = 镜像长度", tot == rb.Binary.Length,
+                          tot + " vs " + rb.Binary.Length);
+
+                    // jmp 那条: E9 + 16 位相对量, 用 FindAt 反查要能命中
+                    CodeLine jmpc = null;
+                    foreach (CodeLine c in rb.Code)
+                        if (c.Bytes.Length == 3 && c.Bytes[0] == 0xE9) { jmpc = c; break; }
+                    Check("清单: 找到 jmp 的近跳编码", jmpc != null, "");
+                    if (jmpc != null)
+                    {
+                        Check("清单: FindAt(偏移) 命中 jmp 这条",
+                              CodeListing.FindAt(rb.Code, jmpc.Offset) == jmpc, "");
+                        Check("清单: FindAt(偏移+1) 仍在 jmp 这条内",
+                              CodeListing.FindAt(rb.Code, jmpc.Offset + 1) == jmpc, "");
+                    }
+
+                    Check("清单: 字节超长记 +N",
+                          CodeListing.BytesToHex(new byte[] { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 }, 6)
+                          == "11 22 33 44 55 66 +2",
+                          CodeListing.BytesToHex(new byte[] { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 }, 6));
+                    Check("清单: 空字节串返回空串", CodeListing.BytesToHex(new byte[0], 6) == "", "");
+
+                    try { Directory.Delete(dir, true); } catch { }
+                }
+                else Check("清单: nasm.exe 与 samples\\sum5.asm 存在", false, nasm2 + " | " + s5);
+            }
 
             Console.WriteLine();
             Console.WriteLine("结果: {0} 通过, {1} 失败", _pass, _fail);

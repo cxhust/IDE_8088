@@ -234,6 +234,68 @@ namespace BdmIde
             return sb.ToString();
         }
 
+        //====================================================================
+        // 堆栈视图
+        //====================================================================
+        /// <summary>
+        /// 把从 (SS*16+SP) 起读到的一段内存排成"堆栈视图"。
+        /// buf 从栈顶开始, 按 8088 小端取字; 每行 4 字(8 字节), 第一行前缀 '>' 标栈顶。
+        /// 行格式: ">7FF0 0202 0000 0000 0000 |........|"
+        /// </summary>
+        public static string FormatStack(ushort ss, ushort sp, byte[] buf, int words)
+        {
+            if (words < 1) words = 1;
+            if (buf == null) buf = new byte[0];
+            if (words * 2 > buf.Length) words = buf.Length / 2;
+
+            var sb = new System.Text.StringBuilder();
+            sb.Append("偏移    +0   +2   +4   +6   |ASCII  |\r\n");
+            for (int w = 0; w < words; w += 4)
+            {
+                int lineWords = Math.Min(4, words - w);
+                ushort off = (ushort)((sp + w * 2) & 0xFFFF);
+                sb.Append(w == 0 ? '>' : ' ');
+                sb.AppendFormat("{0:X4} ", off);
+                var ascii = new System.Text.StringBuilder();
+                for (int j = 0; j < 4; j++)
+                {
+                    if (j < lineWords)
+                    {
+                        int i = (w + j) * 2;
+                        int v = buf[i] | (buf[i + 1] << 8);
+                        sb.AppendFormat("{0:X4} ", v);
+                        ascii.Append(buf[i] >= 0x20 && buf[i] <= 0x7E ? (char)buf[i] : '.');
+                        ascii.Append(buf[i + 1] >= 0x20 && buf[i + 1] <= 0x7E ? (char)buf[i + 1] : '.');
+                    }
+                    else
+                    {
+                        sb.Append("     ");
+                        ascii.Append("  ");
+                    }
+                }
+                sb.Append('|').Append(ascii).Append("|\r\n");
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// 在堆栈区里找"疑似返回地址": 字值落在可执行代码段 [codeLo, codeHi) 内。
+        /// 只做提示, 8088 没有帧指针, 无法可靠回溯。返回相对 SP 的偏移(4 位 hex)。
+        /// </summary>
+        public static List<ushort> SuspectReturns(ushort sp, byte[] buf, int words, int codeLo, int codeHi)
+        {
+            var list = new List<ushort>();
+            if (buf == null || codeHi <= codeLo) return list;
+            if (words * 2 > buf.Length) words = buf.Length / 2;
+            for (int w = 0; w < words; w++)
+            {
+                int i = w * 2;
+                int v = buf[i] | (buf[i + 1] << 8);
+                if (v >= codeLo && v < codeHi) list.Add((ushort)((sp + i) & 0xFFFF));
+            }
+            return list;
+        }
+
         /// <summary>解析 L 命令的结束提示, 返回 null 表示没找到</summary>
         public static string ParseLoadedRange(string text)
         {
